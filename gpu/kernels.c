@@ -1,8 +1,11 @@
 // The programs that run on an NVIDIA GPU.
 //
 // Clang turns this file into PTX, which NVIDIA's driver compiles for the card it finds. The same file is also compiled for the
-// processor by fake_cuda.c, so everything but the driver can be tested on a computer without such a card. That is why every
-// thread works alone here: no barriers, no shared memory, no atomics.
+// processor by fake_cuda.c, so everything but the driver can be tested on a computer without such a card.
+//
+// Most kernels say what one thread does alone. Others have several parts that begin with THREADS: all 256 threads of a block finish
+// one part before the next begins, and what they leave in SHARED memory is there for all of them. No variable lives from one part
+// to the next, because the stand-in goes through the threads one by one in each part.
 //
 // All arguments are 64 bits wide. A kernel gets the number of its thread and uses as many as it needs.
 
@@ -19,6 +22,9 @@ typedef long long i64;
 #define LANE ((u64)__nvvm_read_ptx_sreg_tid_x())
 #define THREAD ((u64)__nvvm_read_ptx_sreg_ctaid_x() * BLOCK + LANE)
 #define JOB ((u64)__nvvm_read_ptx_sreg_ctaid_y())
+#define BLOCK_X ((u64)__nvvm_read_ptx_sreg_ctaid_x())
+#define SHARED(type, name, n) static __attribute__((address_space(3))) type name[n]
+#define THREADS for (int once_ = 1; once_; once_ = 0, __nvvm_barrier_sync(0))
 #define INLINE static inline __attribute__((always_inline))
 // Clang has no 16-bit numbers for this target.
 INLINE float wide(u16 x) { float y; __asm__("cvt.f32.f16 %0, %1;" : "=f"(y) : "h"(x)); return y; }
@@ -50,30 +56,99 @@ INLINE float exp1(float v) {
     return p * bits((u32)(n + 127) << 23);
 }
 
+// The natural logarithm of a positive number.
+INLINE float log1(float x) {
+    u32 i = unbits(x) - 0x3F3504F3u;  // The square root of a half.
+    int n = (int)i >> 23;
+    float m = bits((i & 0x007FFFFFu) + 0x3F3504F3u);
+    float f = (m - 1.0f) / (m + 1.0f), q = f * f;
+    float p = fma1(fma1(fma1(fma1(0.111111111f, q, 0.142857143f), q, 0.2f), q, 0.333333333f), q, 1.0f);
+    return fma1((float)n, 0.693147181f, 2.0f * f * p);
+}
+
+INLINE float sigmoid(float x) { return 1.0f / (1.0f + exp1(-x)); }
+INLINE float silu(float x) { return x / (1.0f + exp1(-x)); }
+
+SHARED(float, tmp, BLOCK);
+SHARED(float, few, 64);
+
+// Adds up what the threads of a block left in tmp, in two parts: afterwards the sum of few[0..16] is the result.
+#define ADD_UP                                                                                                              \
+    THREADS {                                                                                                              \
+        if (LANE >= 16) continue;                                                                                          \
+        float s = 0.0f;                                                                                                    \
+        for (int k = 0; k < 16; k++) s += tmp[LANE + k * 16];                                                              \
+        few[LANE] = s;                                                                                                     \
+    }
+INLINE float added(void) {
+    float s = 0.0f;
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 16; k++) s += few[k];
+    return s;
+}
+
 // ---- Products of a packed matrix and vectors. See src/kern.blood for the formats.
 //
-// One thread makes one row of one result. `job` says which vector: with `jobs`, four numbers for each job (the addresses of the
-// matrix, the vector and the result, and how many rows), else vector `job` of `x` and result `job` of `y`, `stride` numbers apart.
-// A job without a matrix is skipped. With `more`, the result is added to what is there.
+// `cut` threads make one row of one result, each from its share of the columns. The block says which vector: with `jobs`, four
+// numbers for each job (the addresses of the matrix, the vector and the result, and how many rows), else vector `job` of `x` and
+// result `job` of `y`, `step` and `stride` numbers apart. A job without a matrix is skipped.
+//
+// `then` says what happens to a result: 0 stores it, 1 adds it to what is there. 2 is for the mixers of Qwen4 with `a` streams: the
+// first `b` rows are what the second matrix of a mixer gets, the others are how much each stream gets of a step's result. 3 adds it
+// to all `a` streams, times that much, which for vector `job` is at `give + job * b`.
+//
+// Blocks with the same rows and different vectors run side by side, so that they can share what they read.
+
+#ifdef __NVPTX__
+#define PART ((u64)__nvvm_read_ptx_sreg_ctaid_y() * BLOCK + LANE)
+#define VECTOR ((u64)__nvvm_read_ptx_sreg_ctaid_x())
+#endif
+
+typedef struct { const G u8 *w; const G float *x; G float *y; u64 row, part; } Place;
+
+INLINE int find(Place *p, const G u64 *jobs, const G u8 *w, const G float *x, G float *y, u64 rows, u64 step, u64 stride, u64 cut) {
+    u64 job = VECTOR;
+    p->row = PART / cut;
+    p->part = PART % cut;
+    if (jobs) {
+        p->w = (const G u8 *)jobs[job * 4];
+        p->x = (const G float *)jobs[job * 4 + 1];
+        p->y = (G float *)jobs[job * 4 + 2];
+        return p->w && p->row < jobs[job * 4 + 3];
+    }
+    p->w = w;
+    p->x = x + job * step;
+    p->y = y + job * stride;
+    return p->row < rows;
+}
+
+INLINE void finish(G float *y, u64 row, u64 rows, float v, u64 then, const G float *give, u64 a, u64 b) {
+    if (then == 0) y[row] = v;
+    else if (then == 1) y[row] += v;
+    else if (then == 2) y[row] = row < b ? silu(v / (float)a) : 2.0f * sigmoid(v / (float)a);
+    else for (u64 s = 0; s < a; s++) y[s * rows + row] += v * give[VECTOR * b + s];
+}
 
 #define PRODUCT(name)                                                                                                       \
-    KERNEL(name, const G u64 *jobs, const G u8 *w, const G float *x, G float *y, u64 rows, u64 cols, u64 stride, u64 more) { \
-        u64 row = THREAD, job = JOB;                                                                                       \
-        if (jobs) {                                                                                                        \
-            w = (const G u8 *)jobs[job * 4];                                                                               \
-            x = (const G float *)jobs[job * 4 + 1];                                                                        \
-            y = (G float *)jobs[job * 4 + 2];                                                                              \
-            rows = jobs[job * 4 + 3];                                                                                      \
-            if (!w) return;                                                                                                \
-        } else {                                                                                                           \
-            x += job * cols;                                                                                               \
-            y += job * stride;                                                                                             \
-        }                                                                                                                  \
-        if (row >= rows) return;                                                                                           \
-        u64 r = row % 8, g = row / 8;                                                                                      \
-        float tot = 0.0f;
+    KERNEL(name, const G u64 *jobs, const G u8 *w_, const G float *x_, G float *y_, u64 rows, u64 cols_, u64 stride, u64 then, u64 cut,   \
+           const G float *give, u64 a, u64 b_, u64 step) {                                                                                         \
+        THREADS {                                                                                                          \
+            Place p;                                                                                                       \
+            if (!find(&p, jobs, w_, x_, y_, rows, step, stride, cut)) continue;                                           \
+            const u64 cols = cols_ / cut, r = p.row % 8, g = p.row / 8 * cut + p.part;                                     \
+            const G u8 *w = p.w;                                                                                           \
+            const G float *x = p.x + p.part * cols;                                                                        \
+            float tot = 0.0f;
 #define END                                                                                                                \
-        y[row] = more ? y[row] + tot : tot;                                                                                \
+            tmp[LANE] = tot;                                                                                               \
+        }                                                                                                                  \
+        THREADS {                                                                                                          \
+            Place p;                                                                                                       \
+            if (!find(&p, jobs, w_, x_, y_, rows, step, stride, cut) || p.part) continue;                                 \
+            float v = tmp[LANE];                                                                                           \
+            for (u64 i = 1; i < cut; i++) v += tmp[LANE + i];                                                              \
+            finish(p.y, p.row, rows, v, then, give, a, b_);                                                                \
+        }                                                                                                                  \
     }
 
 // The 8 weights that a row has in one 32-bit word, times their numbers.
@@ -105,6 +180,16 @@ INLINE float byte4(u32 v, const G float *x) {
 PRODUCT(mul_full)
     const G float *m = (const G float *)(w + g * cols * 32) + r;
     for (u64 c = 0; c < cols; c++) tot = fma1(m[c * 8], x[c], tot);
+END
+
+PRODUCT(mul_short)
+    const G u16 *m = (const G u16 *)(w + g * cols * 16) + r;
+    for (u64 c = 0; c < cols; c++) tot = fma1(wide(m[c * 8]), x[c], tot);
+END
+
+PRODUCT(mul_brain)
+    const G u16 *m = (const G u16 *)(w + g * cols * 16) + r;
+    for (u64 c = 0; c < cols; c++) tot = fma1(bits((u32)m[c * 8] << 16), x[c], tot);
 END
 
 // Goes through the blocks of 32 columns eight at a time. All their words are asked for before the first is needed, because the
@@ -281,6 +366,47 @@ PRODUCT(mul_mx)
     BLOCKS(136, 8, u32, mx_load, mx_use)
 END
 
+// The 16 steps of the IQ4 formats, from -127 to 113.
+INLINE float step1(u32 v) {
+    u64 t = v & 8 ? 0x7159453526190D01ull : 0xF6EADDCFBFAD9881ull;
+    return (float)(signed char)(t >> ((v & 7) * 8));
+}
+INLINE float step4(u32 v, const G float *x) {
+    float s = step1(v) * x[0];
+    s = fma1(step1(v >> 8), x[1], s);
+    s = fma1(step1(v >> 4), x[2], s);
+    return fma1(step1(v >> 12), x[3], s);
+}
+INLINE float steps(const u32 *v, const G float *x) {
+    float s = 0.0f;
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 8; i++) s += step4(v[i], x + i * 4);
+    return s;
+}
+INLINE void bent_load(const G u8 *w, u64 r, u32 *v, float *d) {
+    d[0] = at_f16(w + r * 2);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 8; i++) v[i] = *(const G u16 *)(w + 16 + i * 16 + r * 2);
+}
+INLINE float bent_use(const u32 *v, const float *d, const G float *x, float tot) { return fma1(d[0], steps(v, x), tot); }
+PRODUCT(mul_bent)
+    BLOCKS(144, 8, u32, bent_load, bent_use)
+END
+
+PRODUCT(mul_curve)
+    w += g * (cols / 256 * 1104);
+    for (u64 b = 0; b < cols / 256; b++, w += 1104) {
+        u32 v[64];
+        float d = at_f16(w + r * 2);
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 64; i++) v[i] = *(const G u16 *)(w + 24 + i / 8 * 136 + i % 8 * 16 + r * 2);
+        float s = 0.0f;
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 8; j++, x += 32) s = fma1((float)(signed char)w[16 + j * 136 + r], steps(v + j * 8, x), s);
+        tot = fma1(d, s, tot);
+    }
+END
+
 INLINE float bytes(const u32 *v, const G float *x, int words) {
     float s = 0.0f;
 #pragma clang loop unroll(full)
@@ -317,22 +443,23 @@ KERNEL(add, G float *y, const G float *x, u64 count, u64 period) {
     if (i < count) y[i] += x[period == count ? i : i % period];
 }
 
-// The squares of each row of x in 32 sums, one for each thread.
-KERNEL(squares, const G float *x, G float *part, u64 rows, u64 cols) {
-    u64 i = THREAD, row = i / 32;
+// Each row of x divided by its root mean square and multiplied by w, which has `period` rows. One block for each row.
+KERNEL(norm, const G float *x, const G float *w, G float *y, u64 rows, u64 cols, u64 period, double eps) {
+    u64 row = BLOCK_X;
     if (row >= rows) return;
-    float s = 0.0f;
     x += row * cols;
-    for (u64 c = i % 32; c < cols; c += 32) s = fma1(x[c], x[c], s);
-    part[i] = s;
-}
-
-// Each row of x divided by its root mean square and multiplied by w.
-KERNEL(norm, const G float *x, const G float *part, const G float *w, G float *y, u64 rows, u64 cols, double eps) {
-    u64 i = THREAD, row = i / cols;
-    if (row >= rows) return;
-    float s = sum32(part + row * 32);
-    y[i] = x[i] * (1.0f / __builtin_sqrtf(s / (float)cols + (float)eps)) * w[i % cols];
+    y += row * cols;
+    w += row % period * cols;
+    THREADS {
+        float s = 0.0f;
+        for (u64 c = LANE; c < cols; c += BLOCK) s = fma1(x[c], x[c], s);
+        tmp[LANE] = s;
+    }
+    ADD_UP
+    THREADS {
+        float by = 1.0f / __builtin_sqrtf(added() / (float)cols + (float)eps);
+        for (u64 c = LANE; c < cols; c += BLOCK) y[c] = x[c] * by * w[c];
+    }
 }
 
 // The same for short rows, where each thread can afford to add up the squares itself.
@@ -383,10 +510,12 @@ KERNEL(keep, const G float *k, const G float *v, const G float *cs, G u16 *ks, G
 #define SPAN 64
 
 // How well each query matches each earlier token. `all` is that many tokens, rounded up to a whole span.
-KERNEL(match, const G float *q, const G u16 *ks, G float *out, u64 first, u64 n, u64 heads, u64 share, u64 dim, u64 all, u64 window, double scale, u64 room) {
+// With `cells`, those are the tokens to look at: `all` numbers for each token, where one behind the newest token is none.
+KERNEL(match, const G float *q, const G u16 *ks, G float *out, u64 first, u64 n, u64 heads, u64 share, u64 dim, u64 all, u64 window, double scale, u64 room, const G u32 *cells) {
     u64 i = THREAD, c = i % all, h = i / all;
     if (h >= n * heads) return;
     u64 pos = first + h / heads;
+    if (cells) c = cells[h / heads * all + c];
     if (c > pos || (window && c + window <= pos)) {
         out[i] = NEVER;
         return;
@@ -400,7 +529,7 @@ KERNEL(match, const G float *q, const G u16 *ks, G float *out, u64 first, u64 n,
 
 // For a span of tokens and a query: the best match, the sum of e^(match - best), and the values weighted alike.
 // One thread for each of these dim + 2 numbers.
-KERNEL(mix, const G float *match, const G u16 *vs, G float *part, u64 n, u64 heads, u64 share, u64 dim, u64 all, u64 room) {
+KERNEL(mix, const G float *match, const G u16 *vs, G float *part, u64 n, u64 heads, u64 share, u64 dim, u64 all, u64 room, const G u32 *cells) {
     u64 i = THREAD, j = i % (dim + 2), job = i / (dim + 2);
     u64 span = job % (all / SPAN), h = job / (all / SPAN);
     if (h >= n * heads) return;
@@ -411,19 +540,21 @@ KERNEL(mix, const G float *match, const G u16 *vs, G float *part, u64 n, u64 hea
         part[i] = j == 0 ? best : 0.0f;
         return;
     }
-    vs += ((h % heads) / share * room + span * SPAN) * dim;
+    vs += (h % heads) / share * room * dim;
+    if (cells) cells += h / heads * all;
     float s = 0.0f;
     for (int c = 0; c < SPAN; c++) {
         // Behind the newest token nothing was ever stored, and 0 times whatever is there may not be 0.
         if (match[c] == NEVER) continue;
         float e = exp1(match[c] - best);
-        s = j == 1 ? s + e : fma1(e, wide(vs[c * dim + j - 2]), s);
+        s = j == 1 ? s + e : fma1(e, wide(vs[(cells ? cells[span * SPAN + c] : span * SPAN + c) * dim + j - 2]), s);
     }
     part[i] = s;
 }
 
 // Puts the spans together. A head may also have a sink, which counts as a match without a value.
-KERNEL(blend, const G float *part, const G float *sinks, G float *out, u64 n, u64 heads, u64 dim, u64 spans) {
+// With `gates`, the result is multiplied by the sigmoid of what is there, which has twice as many numbers for each head.
+KERNEL(blend, const G float *part, const G float *sinks, G float *out, u64 n, u64 heads, u64 dim, u64 spans, const G float *gates) {
     u64 i = THREAD, j = i % dim, h = i / dim;
     if (h >= n * heads) return;
     part += h * spans * (dim + 2);
@@ -437,50 +568,46 @@ KERNEL(blend, const G float *part, const G float *sinks, G float *out, u64 n, u6
         all = fma1(e, p[1], all);
         s = fma1(e, p[2 + j], s);
     }
-    out[i] = s / all;
+    out[i] = s / all * (gates ? sigmoid(gates[h * 2 * dim + j]) : 1.0f);
 }
 
 // ---- Experts.
 
-// The best `used` experts of each token, best first, and their weights. One thread for each token.
-KERNEL(pick, const G float *route, G u32 *ids, G float *by, u64 n, u64 experts, u64 used) {
-    u64 t = THREAD;
+// The best `used` experts of each token, best first, and their weights. One block for each token. Then the jobs of both products
+// of each of them. `table` has the address of each expert, or 0 if it isn't on the card.
+SHARED(u32, who, 256);
+KERNEL(pick, const G float *route, G u32 *ids, G float *by, u64 n, u64 experts, u64 used, const G u64 *table, const G float *x, const G float *both,
+       const G float *mid, const G float *parts, G u64 *in, G u64 *down, u64 embd, u64 ff, u64 half) {
+    u64 t = BLOCK_X;
     if (t >= n) return;
     route += t * experts;
-    ids += t * used;
-    by += t * used;
-    u64 have = 0;
-    for (u64 i = 0; i < experts; i++) {
-        float r = route[i];
-        if (have == used && !(r > by[used - 1])) continue;
-        u64 at = have < used ? have++ : used - 1;
-        while (at > 0 && r > by[at - 1]) {
-            by[at] = by[at - 1];
-            ids[at] = ids[at - 1];
-            at--;
+    THREADS {
+        // An expert's rank is how many are better, or as good and earlier.
+        for (u64 i = LANE; i < experts; i += BLOCK) {
+            float r = route[i];
+            u32 rank = 0;
+            for (u64 j = 0; j < i; j++) rank += route[j] >= r;
+            for (u64 j = i + 1; j < experts; j++) rank += route[j] > r;
+            if (rank < used) { who[rank] = (u32)i; tmp[rank] = r; }
         }
-        by[at] = r;
-        ids[at] = (u32)i;
     }
-    float top = by[0], sum = 0.0f;
-    for (u64 i = 0; i < used; i++) sum += (by[i] = exp1(by[i] - top));
-    for (u64 i = 0; i < used; i++) by[i] = by[i] / sum;
-}
-
-// Writes the jobs of both products of each token and expert. `table` has the address of each expert, or 0 if it isn't on the card.
-KERNEL(plan, const G u32 *ids, const G u64 *table, const G float *x, const G float *both, const G float *mid, const G float *parts, G u64 *in, G u64 *down,
-       u64 n, u64 used, u64 embd, u64 ff, u64 half) {
-    u64 i = THREAD;
-    if (i >= n * used) return;
-    u64 w = table[ids[i]];
-    in[i * 4] = w;
-    in[i * 4 + 1] = (u64)(x + i / used * embd);
-    in[i * 4 + 2] = (u64)(both + i * ff * 2);
-    in[i * 4 + 3] = ff * 2;
-    down[i * 4] = w ? w + half : 0;
-    down[i * 4 + 1] = (u64)(mid + i * ff);
-    down[i * 4 + 2] = (u64)(parts + i * embd);
-    down[i * 4 + 3] = embd;
+    THREADS {
+        u64 k = LANE, i = t * used + k;
+        if (k >= used) continue;
+        float sum = 0.0f;
+        for (u64 j = 0; j < used; j++) sum += exp1(tmp[j] - tmp[0]);
+        ids[i] = who[k];
+        by[i] = exp1(tmp[k] - tmp[0]) / sum;
+        u64 w = table[who[k]];
+        in[i * 4] = w;
+        in[i * 4 + 1] = (u64)(x + t * embd);
+        in[i * 4 + 2] = (u64)(both + i * ff * 2);
+        in[i * 4 + 3] = ff * 2;
+        down[i * 4] = w ? w + half : 0;
+        down[i * 4 + 1] = (u64)(mid + i * ff);
+        down[i * 4 + 2] = (u64)(parts + i * embd);
+        down[i * 4 + 3] = embd;
+    }
 }
 
 // The gate times the other branch, for `rows` rows of `both`, each of which has the gate first.
@@ -499,16 +626,351 @@ KERNEL(gate, const G float *both, G float *mid, const G u32 *ids, const G float 
     }
 }
 
-// Adds what the experts of each token said to it, except those that had no matrix in `jobs`.
-KERNEL(gather, const G float *parts, const G float *by, const G u32 *ids, const G u64 *jobs, const G float *bias, G float *h, u64 n, u64 used, u64 embd) {
+// Adds what the experts of each token said to it, except those that had no matrix in `jobs`, and what is in `more` if that isn't 0.
+// With `give`, all `streams` get it, each times its number there; those of the next token are `stride` further.
+KERNEL(gather, const G float *parts, const G float *by, const G u32 *ids, const G u64 *jobs, const G float *bias, G float *h, u64 n, u64 used, u64 embd,
+       const G float *more, const G float *give, u64 streams, u64 stride) {
     u64 i = THREAD, t = i / embd, j = i % embd;
     if (t >= n) return;
-    float s = 0.0f;
+    float s = more ? more[i] : 0.0f;
     for (u64 k = 0; k < used; k++) {
         if (!jobs[(t * used + k) * 4]) continue;
         float v = parts[(t * used + k) * embd + j];
         if (bias) v += bias[ids[t * used + k] * embd + j];
         s = fma1(by[t * used + k], v, s);
     }
-    h[i] += s;
+    if (!give) h[i] += s;
+    else for (u64 k = 0; k < streams; k++) h[(t * streams + k) * embd + j] += s * give[t * stride + k];
+}
+
+// ---- Qwen4. See src/qwen4.blood for what it is about.
+
+// One vector out of the streams: their mean, after each number was multiplied by the sigmoid of its gate.
+KERNEL(take, const G float *x, const G float *gates, G float *y, u64 n, u64 embd, u64 streams) {
+    u64 i = THREAD, t = i / embd, j = i % embd;
+    if (t >= n) return;
+    float s = 0.0f;
+    for (u64 k = 0; k < streams; k++) {
+        u64 at = (t * streams + k) * embd + j;
+        s += x[at] * sigmoid(gates[at]);
+    }
+    y[i] = s / (float)streams;
+}
+
+// A convolution of each channel with its own past, then silu. The last inputs are in `ring`, which has the token at `pos` in row
+// `pos % size`. With `save` they are put there, which is only right when no row is still needed. With `more` the result is added.
+KERNEL(conv, const G float *x, const G float *w, G float *ring, G float *y, u64 first, u64 n, u64 wide_, u64 stride, u64 kernel, u64 gap, u64 size, u64 save, u64 more) {
+    u64 i = THREAD, t = i / wide_, c = i % wide_;
+    if (t >= n) return;
+    float s = 0.0f;
+    for (u64 k = 0; k < kernel; k++) {
+        u64 back = (kernel - 1 - k) * gap;
+        if (back > first + t) continue;
+        float v = back <= t ? x[(t - back) * stride + c] : ring[(first + t - back) % size * wide_ + c];
+        s = fma1(w[k * wide_ + c], v, s);
+    }
+    s = silu(s);
+    y[i] = more ? y[i] + s : s;
+    if (save) ring[(first + t) % size * wide_ + c] = x[t * stride + c];
+}
+
+// Puts the last `size` inputs of a convolution into its ring.
+KERNEL(save, const G float *x, G float *ring, u64 first, u64 n, u64 wide_, u64 stride, u64 size) {
+    u64 i = THREAD, t = i / wide_, c = i % wide_;
+    u64 count = n < size ? n : size;
+    if (t >= count) return;
+    t += n - count;
+    ring[(first + t) % size * wide_ + c] = x[t * stride + c];
+}
+
+// Runs tokens through a delta net: each thread has one row of the matrix of one head. `x` has the queries, keys and values of each
+// token, and `gates` how much each head learns and forgets. The matrices are kept `slots` times. Those from slot `from` are read.
+// If there are fewer tokens than slots, those after each token go to the slots that follow, so that tokens can be taken back.
+// Otherwise only the last ones are kept, in the next slot.
+INLINE void net_row(int dim, const G float *x, const G float *gates, G float *net, const G float *bias, const G float *decay, G float *y,
+                    u64 n, u64 keys, u64 values, u64 slots, u64 from, float eps) {
+    u64 i = THREAD, j = i % dim, h = i / dim, each = values * dim * dim, wide_ = (keys * 2 + values) * dim;
+    if (h >= values) return;
+    net += (h * dim + j) * dim;
+    const G float *old = net + from * each;
+    float s[128];
+#pragma clang loop unroll(full)
+    for (int c = 0; c < dim; c++) s[c] = old[c];
+    for (u64 t = 0; t < n; t++, x += wide_, gates += values * 2) {
+        const G float *q = x + h % keys * dim, *k = q + keys * dim;
+        float kk = eps, qq = eps, sk = 0.0f;
+#pragma clang loop unroll(full)
+        for (int c = 0; c < dim; c++) {
+            kk = fma1(k[c], k[c], kk);
+            qq = fma1(q[c], q[c], qq);
+            sk = fma1(s[c], k[c], sk);
+        }
+        float by = 1.0f / __builtin_sqrtf(kk), a = gates[values + h] + bias[h];
+        float forget = exp1((a > 20.0f ? a : log1(1.0f + exp1(a))) * decay[h]);
+        float d = (x[(keys * 2 + h) * dim + j] - sk * by * forget) * sigmoid(gates[h]) * by, o = 0.0f;
+#pragma clang loop unroll(full)
+        for (int c = 0; c < dim; c++) {
+            s[c] = fma1(k[c], d, s[c] * forget);
+            o = fma1(s[c], q[c], o);
+        }
+        y[t * values * dim + i] = o / __builtin_sqrtf(qq * (float)dim);
+        if (n < slots || t + 1 == n) {
+            G float *to = net + (from + (n < slots ? t + 1 : 1)) % slots * each;
+#pragma clang loop unroll(full)
+            for (int c = 0; c < dim; c++) to[c] = s[c];
+        }
+    }
+}
+KERNEL(learn, const G float *x, const G float *gates, G float *net, const G float *bias, const G float *decay, G float *y, u64 n, u64 keys, u64 values,
+       u64 dim, u64 slots, u64 from, double eps) {
+    if (dim == 128) net_row(128, x, gates, net, bias, decay, y, n, keys, values, slots, from, (float)eps);
+    else if (dim == 64) net_row(64, x, gates, net, bias, decay, y, n, keys, values, slots, from, (float)eps);
+    else net_row(32, x, gates, net, bias, decay, y, n, keys, values, slots, from, (float)eps);
+}
+
+// The norm of each head's result, times the sigmoid of `gates`, whose tokens are `stride` apart.
+KERNEL(close, const G float *x, const G float *w, const G float *gates, G float *y, u64 n, u64 heads, u64 dim, u64 stride, double eps) {
+    u64 i = THREAD, h = i / dim, j = i % dim, t = h / heads;
+    if (t >= n) return;
+    x += h * dim;
+    float s = 0.0f;
+    for (u64 c = 0; c < dim; c++) s = fma1(x[c], x[c], s);
+    y[i] = x[j] * (1.0f / __builtin_sqrtf(s / (float)dim + (float)eps)) * w[j] * sigmoid(gates[t * stride + h % heads * dim + j]);
+}
+
+// Makes heads ready: divides each by its root mean square, multiplies it by w, and turns its first `rot` numbers. Each thread has
+// two numbers. The heads of x are `step` apart.
+#define READY(x, w, cs, dim, rot, eps)                                                                                      \
+    u64 half = rot / 2, turns = j < half, p = turns ? j : rot + (j - half) * 2, q = turns ? j + half : p + 1;               \
+    float s = 0.0f;                                                                                                        \
+    for (u64 c = 0; c < dim; c++) s = fma1((x)[c], (x)[c], s);                                                             \
+    float by = 1.0f / __builtin_sqrtf(s / (float)dim + (float)eps);                                                        \
+    float a = (x)[p] * by * w[p], b = (x)[q] * by * w[q];                                                                  \
+    float na = turns ? a * (cs)[j] - b * (cs)[half + j] : a, nb = turns ? a * (cs)[half + j] + b * (cs)[j] : b;
+
+KERNEL(ready, const G float *x, const G float *w, const G float *cs, G float *y, u64 n, u64 heads, u64 dim, u64 rot, u64 step, double eps) {
+    u64 i = THREAD, j = i % (dim / 2), h = i / (dim / 2);
+    if (h >= n * heads) return;
+    x += h * step;
+    y += h * dim;
+    cs += h / heads * rot;
+    READY(x, w, cs, dim, rot, eps)
+    y[p] = na;
+    y[q] = nb;
+}
+
+// The same for keys, which go to the context with their values.
+KERNEL(keep_ready, const G float *x, const G float *v, const G float *w, const G float *cs, G u16 *ks, G u16 *vs, u64 first, u64 n, u64 heads, u64 dim, u64 rot,
+       u64 room, double eps) {
+    u64 i = THREAD, j = i % (dim / 2), h = i / (dim / 2);
+    if (h >= n * heads) return;
+    u64 t = h / heads, to = ((h % heads) * room + first + t) * dim;
+    x += h * dim;
+    v += h * dim;
+    cs += t * rot;
+    READY(x, w, cs, dim, rot, eps)
+    ks[to + p] = narrow(na);
+    ks[to + q] = narrow(nb);
+    vs[to + p] = narrow(v[p]);
+    vs[to + q] = narrow(v[q]);
+}
+
+// Keeps the index keys of the last tokens in a ring, and makes one key for each block of `each` tokens that is now full: their mean,
+// with a norm, turned by the position of the first. `cs` starts `each - 1` tokens before the first of these. One block for each token.
+KERNEL(pool, const G float *raw, G float *ring, const G float *w, const G float *cs, G float *keys, u64 first, u64 n, u64 dim, u64 rot, u64 each, u64 size, double eps) {
+    u64 t = BLOCK_X, pos = first + t;
+    if (t >= n) return;
+    THREADS {
+        for (u64 j = LANE; j < dim; j += BLOCK) ring[pos % size * dim + j] = raw[t * dim + j];
+    }
+    if ((pos + 1) % each) return;
+    cs += t * rot;
+    THREADS {
+        float s = 0.0f;
+        for (u64 j = LANE; j < dim; j += BLOCK) {
+            float m = 0.0f;
+            for (u64 k = 0; k < each; k++) m += k <= t ? raw[(t - k) * dim + j] : ring[(pos - k) % size * dim + j];
+            s = fma1(m, m, s);
+        }
+        tmp[LANE] = s;
+    }
+    ADD_UP
+    THREADS {
+        u64 half = rot / 2;
+        float by = 1.0f / __builtin_sqrtf(added() / (float)dim + (float)(eps * (double)(each * each)));
+        G float *to = keys + pos / each * dim;
+        for (u64 j = LANE; j < dim; j += BLOCK) {
+            u64 other = j < half ? j + half : j - half;
+            float a = 0.0f, b = 0.0f;
+            for (u64 k = 0; k < each; k++) {
+                a += k <= t ? raw[(t - k) * dim + j] : ring[(pos - k) % size * dim + j];
+                if (j < rot) b += k <= t ? raw[(t - k) * dim + other] : ring[(pos - k) % size * dim + other];
+            }
+            a *= by * w[j];
+            if (j < rot) {
+                b *= by * w[other];
+                a = j < half ? a * cs[j] - b * cs[half + j] : b * cs[j] + a * cs[j - half];
+            }
+            to[j] = a;
+        }
+    }
+}
+
+// How well each full block before a token fits its index queries.
+KERNEL(score, const G float *q, const G float *keys, G float *out, u64 first, u64 n, u64 heads, u64 dim, u64 each, u64 blocks) {
+    u64 i = THREAD, t = i / blocks, b = i % blocks;
+    if (t >= n) return;
+    if ((b + 1) * each > first + t + 1) {
+        out[i] = -1.0f;
+        return;
+    }
+    q += t * heads * dim;
+    keys += b * dim;
+    float all = 0.0f;
+    for (u64 h = 0; h < heads; h++, q += dim) {
+        float s = 0.0f;
+        for (u64 j = 0; j < dim; j++) s = fma1(q[j], keys[j], s);
+        all += s > 0.0f ? s : 0.0f;
+    }
+    out[i] = all;
+}
+
+// The tokens that each token looks at: those of the best blocks, `budget` at most, and those after the last full block. While there
+// are no more blocks than that, all tokens. `cells` has `room` numbers for each token. One block for each token.
+SHARED(u32, counts, BLOCK);
+SHARED(u32, limits, 4);
+KERNEL(choose, const G float *scores, G u32 *cells, u64 first, u64 n, u64 each, u64 budget, u64 blocks, u64 room) {
+    u64 t = BLOCK_X, pos = first + t, full = (pos + 1) / each, want = budget / each;
+    if (t >= n) return;
+    cells += t * room;
+    if (full <= want) {
+        THREADS {
+            for (u64 c = LANE; c < room; c += BLOCK) cells[c] = c <= pos ? (u32)c : 0xFFFFFFFFu;
+        }
+        return;
+    }
+    scores += t * blocks;
+    // The score of the last block to take, bit by bit: the largest number that at least `want` scores reach.
+    THREADS { if (LANE == 0) limits[0] = 0; }
+    for (int bit = 30; bit >= 0; bit--) {
+        THREADS {
+            u32 least = limits[0] | 1u << bit, k = 0;
+            for (u64 b = LANE; b < full; b += BLOCK) k += unbits(scores[b]) >= least;
+            counts[LANE] = k;
+        }
+        THREADS {
+            if (LANE >= 16) continue;
+            u32 k = 0;
+            for (int i = 0; i < 16; i++) k += counts[LANE + i * 16];
+            who[LANE] = k;
+        }
+        THREADS {
+            if (LANE) continue;
+            u32 k = 0;
+            for (int i = 0; i < 16; i++) k += who[i];
+            if (k >= want) limits[0] |= 1u << bit;
+        }
+    }
+    // Every thread has a stretch of blocks, and has to know how many of those before it are better and as good as the last one.
+    u64 stretch = (full + BLOCK - 1) / BLOCK;
+    THREADS {
+        u32 better = 0, equal = 0, least = limits[0];
+        for (u64 b = LANE * stretch; b < (LANE + 1) * stretch && b < full; b++) {
+            u32 s = unbits(scores[b]);
+            better += s > least;
+            equal += s == least;
+        }
+        counts[LANE] = better;
+        who[LANE] = equal;
+    }
+    THREADS {
+        u32 better = 0, equal = 0, all = 0, least = limits[0];
+        for (u64 i = 0; i < BLOCK; i++) all += counts[i];
+        for (u64 i = 0; i < LANE; i++) { better += counts[i]; equal += who[i]; }
+        u32 spare = (u32)want - all;
+        for (u64 b = LANE * stretch; b < (LANE + 1) * stretch && b < full; b++) {
+            u32 s = unbits(scores[b]);
+            int take = s > least || (s == least && equal < spare);
+            u64 at = better + (equal < spare ? equal : spare);
+            if (take) for (u64 k = 0; k < each; k++) cells[at * each + k] = (u32)(b * each + k);
+            better += s > least;
+            equal += s == least;
+        }
+        for (u64 c = want * each + LANE; c < room; c += BLOCK) {
+            u64 p = full * each + c - want * each;
+            cells[c] = p <= pos ? (u32)p : 0xFFFFFFFFu;
+        }
+    }
+}
+
+// The gate times the other branch of the expert that all tokens use, which is multiplied by the sigmoid of x times w. One block for
+// 256 numbers of a token.
+KERNEL(shared_gate, const G float *both, const G float *x, const G float *w, G float *mid, u64 n, u64 ff, u64 embd) {
+    u64 parts = (ff + BLOCK - 1) / BLOCK, t = BLOCK_X / parts, part = BLOCK_X % parts;
+    if (t >= n) return;
+    x += t * embd;
+    both += t * ff * 2;
+    THREADS {
+        float s = 0.0f;
+        for (u64 c = LANE; c < embd; c += BLOCK) s = fma1(x[c], w[c], s);
+        tmp[LANE] = s;
+    }
+    ADD_UP
+    THREADS {
+        u64 j = part * BLOCK + LANE;
+        if (j >= ff) continue;
+        mid[t * ff + j] = silu(both[j]) * both[ff + j] * sigmoid(added());
+    }
+}
+
+// What the table of word pairs says to each stream: how much of it depends on how well its key fits the stream. That is added to the
+// stream, and the same with a norm goes to `even` for the convolution. One block for each stream.
+KERNEL(say, const G float *key, const G float *value, G float *h, const G float *norm_key, const G float *norm_query, const G float *norm_conv, G float *even,
+       u64 n, u64 embd, u64 streams, double eps) {
+    u64 row = BLOCK_X, at = row % streams * embd;
+    if (row >= n * streams) return;
+    key += row * embd;
+    h += row * embd;
+    even += row * embd;
+    value += row / streams * embd;
+    THREADS {
+        float s = 0.0f;
+        for (u64 c = LANE; c < embd; c += BLOCK) s = fma1(key[c], key[c], s);
+        tmp[LANE] = s;
+    }
+    ADD_UP
+    THREADS { if (LANE == 0) few[16] = 1.0f / __builtin_sqrtf(added() / (float)embd + (float)eps); }
+    THREADS {
+        float s = 0.0f;
+        for (u64 c = LANE; c < embd; c += BLOCK) s = fma1(h[c], h[c], s);
+        tmp[LANE] = s;
+    }
+    ADD_UP
+    THREADS { if (LANE == 0) few[17] = 1.0f / __builtin_sqrtf(added() / (float)embd + (float)eps); }
+    THREADS {
+        float s = 0.0f;
+        for (u64 c = LANE; c < embd; c += BLOCK) s = fma1(key[c] * norm_key[at + c], h[c] * norm_query[at + c], s);
+        tmp[LANE] = s;
+    }
+    ADD_UP
+    THREADS {
+        if (LANE) continue;
+        float s = added() * few[16] * few[17] / __builtin_sqrtf((float)embd), m = s < 0.0f ? -s : s;
+        float r = __builtin_sqrtf(m > 0.000001f ? m : 0.000001f);
+        few[18] = sigmoid(s > 0.0f ? r : s < 0.0f ? -r : 0.0f);
+    }
+    THREADS {
+        float s = 0.0f;
+        for (u64 c = LANE; c < embd; c += BLOCK) s = fma1(value[c] * few[18], value[c] * few[18], s);
+        tmp[LANE] = s;
+    }
+    ADD_UP
+    THREADS {
+        float by = 1.0f / __builtin_sqrtf(added() / (float)embd + (float)eps);
+        for (u64 c = LANE; c < embd; c += BLOCK) {
+            float v = value[c] * few[18];
+            even[c] = v * by * norm_conv[at + c];
+            h[c] += v;
+        }
+    }
 }

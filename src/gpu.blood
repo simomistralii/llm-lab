@@ -4,11 +4,11 @@
 namespace llmlab.gpu
 
 /// Tokens of one pass at most.
-const BATCH: u64 = 256
+pub const BATCH: u64 = 256
 /// Matches of queries and earlier tokens to compute at once.
 const MATCHES: u64 = 8388608
 /// Tokens of a span, as gpu/kernels.c has it.
-const SPAN: u64 = 64
+pub const SPAN: u64 = 64
 const NOBODY: u64 = std.u64.MAX
 
 /// Addresses of the weights of a layer, 0 for what it doesn't have.
@@ -22,8 +22,8 @@ const NOBODY: u64 = std.u64.MAX
 }
 
 /// Memory for numbers on their way.
-@derive(Copy) struct Scratch {
-    h: u64, x: u64, part: u64, turns: u64, q: u64, k: u64, v: u64, q2: u64, k2: u64, out: u64, matches: u64, mixed: u64,
+@derive(Copy) pub struct Scratch {
+    h: u64, x: u64, turns: u64, q: u64, k: u64, v: u64, q2: u64, k2: u64, out: u64, matches: u64, mixed: u64,
     route: u64, ids: u64, first: u64, second: u64, both: u64, mid: u64, said: u64, scores: u64,
 }
 
@@ -51,11 +51,13 @@ pub struct Gpu {
     /// Nanoseconds that the processor waited for the GPU, and that it computed missing experts.
     waited: u64,
     helped: u64,
+    /// What only Qwen4 has, or nothing.
+    four: Vec<llmlab.gpu4.Four>,
 }
 
-struct Loader { cuda: llmlab.cuda.Cuda, used: u64 }
+pub struct Loader { cuda: llmlab.cuda.Cuda, used: u64 }
 
-fn Loader.f32s(mut l: Loader, d: [f32]) -> u64 needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
+pub fn Loader.f32s(mut l: Loader, d: [f32]) -> u64 needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
     if d.len() == 0 { return 0 }
     let at = l.cuda.reserve("the weights", d.len() * 4)?
     l.cuda.put_f32(at, d)?
@@ -63,7 +65,7 @@ fn Loader.f32s(mut l: Loader, d: [f32]) -> u64 needs { llmlab.cuda.Driver } fail
     at
 }
 
-fn Loader.weights(mut l: Loader, w: llmlab.model.Weights) -> u64 needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
+pub fn Loader.weights(mut l: Loader, w: llmlab.model.Weights) -> u64 needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
     if w.rows == 0 { return 0 }
     let at = l.cuda.reserve("the weights", w.bytes.len())?
     l.cuda.put(at, w.bytes.view_of())?
@@ -71,7 +73,7 @@ fn Loader.weights(mut l: Loader, w: llmlab.model.Weights) -> u64 needs { llmlab.
     at
 }
 
-fn Loader.room(mut l: Loader, what: str, bytes: u64) -> u64 needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
+pub fn Loader.room(mut l: Loader, what: str, bytes: u64) -> u64 needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
     l.used += bytes
     l.cuda.reserve(what, bytes)?
 }
@@ -84,7 +86,8 @@ needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver, llmlab.cuda.Unix, llmla
     let l = Loader { cuda: llmlab.cuda.open()?, used: 0 }
     let limit = if memory > 0 { std.num.min(memory, l.cuda.free) } else { l.cuda.free - std.num.min(l.cuda.free / 16, 805306368) }
     let room = (std.num.max(1, context) + SPAN - 1) / SPAN * SPAN
-    let store = c.kv_heads * room * c.head_dim * 2
+    // Qwen4 has its own context.
+    let store = if m.four.len() > 0 { 0 } else { c.kv_heads * room * c.head_dim * 2 }
     let layers: Vec<Place> = []
     for w in m.layers {
         layers.push(Place {
@@ -105,7 +108,7 @@ needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver, llmlab.cuda.Unix, llmla
     let wide = std.num.max(MATCHES, c.heads * room)
     let what = "numbers on their way"
     let s = Scratch {
-        h: l.room(what, BATCH * c.embd * 4)?, x: l.room(what, BATCH * c.embd * 4)?, part: l.room(what, BATCH * 128)?,
+        h: l.room(what, BATCH * c.embd * 4)?, x: l.room(what, BATCH * c.embd * 4)?,
         turns: l.room(what, BATCH * c.head_dim * 4)?, q: l.room(what, BATCH * (c.heads * c.head_dim + 8) * 4)?,
         k: l.room(what, BATCH * (c.kv_heads * c.head_dim + 8) * 4)?, v: l.room(what, BATCH * (c.kv_heads * c.head_dim + 8) * 4)?,
         q2: l.room(what, BATCH * c.heads * c.head_dim * 4)?, k2: l.room(what, BATCH * c.kv_heads * c.head_dim * 4)?,
@@ -114,7 +117,9 @@ needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver, llmlab.cuda.Unix, llmla
         first: l.room(what, each * 32)?, second: l.room(what, each * 32)?, both: l.room(what, each * (ff * 2 + 8) * 4)?, mid: l.room(what, each * ff * 4)?,
         said: l.room(what, each * c.embd * 4)?, scores: l.room(what, (c.vocab + 8) * 4 * 16)?,
     }
-    for i in 0..c.layers {
+    let four: Vec<llmlab.gpu4.Four> = []
+    if m.four.len() > 0 { four.push(llmlab.gpu4.load(mut l, m, s, room, 1)?) }
+    for i in 0..if m.four.len() > 0 { 0 } else { c.layers } {
         let w = m.layers[i]
         if w.q.fmt != w.k.fmt || w.q.fmt != w.v.fmt { continue }
         let p = layers[i]
@@ -126,7 +131,7 @@ needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver, llmlab.cuda.Unix, llmla
     let count = c.layers * c.experts
     let g = Gpu {
         cuda: move l.cuda, layers: move layers, norm, output, s, room, here: Vec.filled(count, 0), table: 0, base: 0, stride: 0, slots: [],
-        missing: Vec.filled(c.layers, c.experts), hits: 0, misses: 0, moved: 0, waited: 0, helped: 0,
+        missing: Vec.filled(c.layers, c.experts), hits: 0, misses: 0, moved: 0, waited: 0, helped: 0, four: move four,
     }
     if count == 0 { return move g }
     g.table = g.cuda.reserve("the experts", count * 8)?
@@ -164,9 +169,31 @@ fn program(f: llmlab.kern.Fmt) -> str {
     match f { .Full => "mul_full", .Nib => "mul_nib", .Knib => "mul_knib", .Mx => "mul_mx", .Byte => "mul_byte", .Half => "mul_half", .Five => "mul_five", .Three => "mul_three", .Two => "mul_two", .Short => "mul_short", .Brain => "mul_brain", .Curve => "mul_curve", .Bent => "mul_bent" }
 }
 
-/// Matrix `w` at `at` times `n` vectors at `x`. Results are `stride` numbers apart.
-fn Gpu.mul(g: Gpu, w: llmlab.model.Weights, at: u64, x: u64, y: u64, n: u64, stride: u64, more: bool) needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
-    g.cuda.start(program(w.fmt), w.rows, n, [0, at, x, y, w.rows, w.cols, stride, if more { 1 } else { 0 }])?
+/// What happens to the result of a product. See gpu/kernels.c.
+@derive(Copy) pub enum Then { Store, Add, Squash { streams: u64, low: u64 }, Give { give: u64, streams: u64, stride: u64 } }
+
+/// Into how many parts to cut each row of a product, so that enough threads read at the same time.
+fn cut(f: llmlab.kern.Fmt, rows: u64, cols: u64, n: u64) -> u64 {
+    let k: u64 = 1
+    while k < 64 && cols % (k * 2) == 0 && cols / (k * 2) >= 256 && cols / (k * 2) % f.block() == 0 && rows * n * k * 2 <= 131072 { k *= 2 }
+    k
+}
+
+/// Matrix `w` at `at` times `n` vectors at `x`, which are `step` numbers apart. Results are `stride` numbers apart.
+pub fn Gpu.mul_from(g: Gpu, w: llmlab.model.Weights, at: u64, x: u64, step: u64, y: u64, n: u64, stride: u64, then: Then) needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
+    let k = cut(w.fmt, w.rows, w.cols, n)
+    let (code, give, a, b): (u64, u64, u64, u64) = match then { .Store => (0, 0, 0, 0), .Add => (1, 0, 0, 0), .Squash { streams, low } => (2, 0, streams, low), .Give { give, streams, stride } => (3, give, streams, stride) }
+    g.cuda.start(program(w.fmt), w.rows * k, n, [0, at, x, y, w.rows, w.cols, stride, code, k, give, a, b, step])?
+}
+
+pub fn Gpu.mul(g: Gpu, w: llmlab.model.Weights, at: u64, x: u64, y: u64, n: u64, stride: u64, then: Then) needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
+    g.mul_from(w, at, x, w.cols, y, n, stride, then)?
+}
+
+/// The products of a list, of matrices with at most `rows` rows.
+pub fn Gpu.many(g: Gpu, f: llmlab.kern.Fmt, list: u64, rows: u64, cols: u64, count: u64) needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
+    let k = cut(f, rows, cols, count)
+    g.cuda.start(program(f), rows * k, count, [list, 0, 0, 0, rows, cols, 0, 0, k, 0, 0, 0, cols])?
 }
 
 fn Gpu.add(g: Gpu, y: u64, x: u64, count: u64, period: u64) needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
@@ -174,8 +201,26 @@ fn Gpu.add(g: Gpu, y: u64, x: u64, count: u64, period: u64) needs { llmlab.cuda.
 }
 
 fn Gpu.normed(g: Gpu, x: u64, w: u64, y: u64, rows: u64, cols: u64, eps: f64) needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
-    g.cuda.start("squares", rows * 32, 1, [x, g.s.part, rows, cols])?
-    g.cuda.start("norm", rows * cols, 1, [x, g.s.part, w, y, rows, cols, eps.to_bits()])?
+    g.cuda.start("norm", rows * 256, 1, [x, w, y, rows, cols, 1, eps.to_bits()])?
+}
+
+/// What `n` tokens find when they look at earlier ones, into z.out. With `cells`, those are the tokens to look at, `all` for each.
+pub fn Gpu.look(g: Gpu, m: llmlab.model.Model, q: u64, keys: u64, values: u64, sinks: u64, cells: u64, gates: u64, first: u64, n: u64, all: u64, window: u64)
+needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
+    let c = m.head.config
+    let (d, heads, s) = (c.head_dim, c.heads, g.s)
+    let share = heads / c.kv_heads
+    let scale = 1.0 / d.to_f64().sqrt()
+    let some = std.num.max(1, std.num.max(MATCHES, heads * g.room) / (heads * all))
+    let at: u64 = 0
+    while at < n {
+        let count = std.num.min(some, n - at)
+        let list = if cells == 0 { 0 } else { cells + at * all * 4 }
+        g.cuda.start("match", count * heads * all, 1, [q + at * heads * d * 4, keys, s.matches, first + at, count, heads, share, d, all, window, scale.to_bits(), g.room, list])?
+        g.cuda.start("mix", count * heads * (all / SPAN) * (d + 2), 1, [s.matches, values, s.mixed, count, heads, share, d, all, g.room, list])?
+        g.cuda.start("blend", count * heads * d, 1, [s.mixed, sinks, s.out + at * heads * d * 4, count, heads, d, all / SPAN, if gates == 0 { 0 } else { gates + at * heads * d * 8 }])?
+        at += count
+    }
 }
 
 fn Gpu.attention(g: Gpu, m: llmlab.model.Model, l: u64, first: u64, n: u64) needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
@@ -186,11 +231,11 @@ fn Gpu.attention(g: Gpu, m: llmlab.model.Model, l: u64, first: u64, n: u64) need
     let d = c.head_dim
     let (heads, few) = (c.heads, c.kv_heads)
     if n == 1 && p.three != 0 {
-        g.cuda.start(program(w.q.fmt), heads * d, 3, [p.three, 0, 0, 0, 0, c.embd, 0, 0])?
+        g.many(w.q.fmt, p.three, heads * d, c.embd, 3)?
     } else {
-        g.mul(w.q, p.q, s.x, s.q, n, heads * d, false)?
-        g.mul(w.k, p.k, s.x, s.k, n, few * d, false)?
-        g.mul(w.v, p.v, s.x, s.v, n, few * d, false)?
+        g.mul(w.q, p.q, s.x, s.q, n, heads * d, .Store)?
+        g.mul(w.k, p.k, s.x, s.k, n, few * d, .Store)?
+        g.mul(w.v, p.v, s.x, s.v, n, few * d, .Store)?
     }
     g.add(s.q, p.q_bias, n * heads * d, heads * d)?
     g.add(s.k, p.k_bias, n * few * d, few * d)?
@@ -206,18 +251,8 @@ fn Gpu.attention(g: Gpu, m: llmlab.model.Model, l: u64, first: u64, n: u64) need
     g.cuda.start("keep", n * few * d / 2, 1, [k, s.v, s.turns, p.keys, p.values, first, n, few, d, side, g.room])?
     let window = if c.window > 0 && l % c.window_every < c.window_every - 1 { c.window } else { 0 }
     let all = (first + n + SPAN - 1) / SPAN * SPAN
-    let share = heads / few
-    let scale = 1.0 / d.to_f64().sqrt()
-    let some = std.num.max(1, std.num.max(MATCHES, heads * g.room) / (heads * all))
-    let at: u64 = 0
-    while at < n {
-        let count = std.num.min(some, n - at)
-        g.cuda.start("match", count * heads * all, 1, [q + at * heads * d * 4, p.keys, s.matches, first + at, count, heads, share, d, all, window, scale.to_bits(), g.room])?
-        g.cuda.start("mix", count * heads * (all / SPAN) * (d + 2), 1, [s.matches, p.values, s.mixed, count, heads, share, d, all, g.room])?
-        g.cuda.start("blend", count * heads * d, 1, [s.mixed, p.sinks, s.out + at * heads * d * 4, count, heads, d, all / SPAN])?
-        at += count
-    }
-    g.mul(w.o, p.o, s.out, s.h, n, c.embd, true)?
+    g.look(m, q, p.keys, p.values, p.sinks, 0, 0, first, n, all, window)?
+    g.mul(w.o, p.o, s.out, s.h, n, c.embd, .Add)?
     g.add(s.h, p.o_bias, n * c.embd, c.embd)?
 }
 
@@ -226,15 +261,19 @@ fn Gpu.dense(g: Gpu, m: llmlab.model.Model, l: u64, n: u64) needs { llmlab.cuda.
     let w = m.layers[l]
     let p = g.layers[l]
     let s = g.s
-    g.mul(w.gate, p.gate, s.x, s.both, n, c.ff * 2, false)?
-    g.mul(w.up, p.up, s.x, s.both + c.ff * 4, n, c.ff * 2, false)?
+    g.mul(w.gate, p.gate, s.x, s.both, n, c.ff * 2, .Store)?
+    g.mul(w.up, p.up, s.x, s.both + c.ff * 4, n, c.ff * 2, .Store)?
     g.cuda.start("gate", n * c.ff, 1, [s.both, s.mid, 0, 0, 0, n, c.ff, 0])?
-    g.mul(w.down, p.down, s.mid, s.h, n, c.embd, true)?
+    g.mul(w.down, p.down, s.mid, s.h, n, c.embd, .Add)?
 }
+
+/// Where the result of experts goes: to `h`, after adding what is at `more` if that isn't 0. With `give`, all streams get it, each
+/// times its number there.
+@derive(Copy) pub struct Target { h: u64, more: u64, give: u64, streams: u64, stride: u64 }
 
 /// The experts of a layer. Which ones the tokens need is only known once the GPU has computed it, so unless it has all of them,
 /// the processor waits for that, and computes the others while the GPU goes on.
-fn Gpu.mixture(mut g: Gpu, m: llmlab.model.Model, mut s: llmlab.model.Session, l: u64, n: u64)
+pub fn Gpu.mixture(mut g: Gpu, m: llmlab.model.Model, mut s: llmlab.model.Session, l: u64, n: u64, to: Target)
 needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
     let c = m.head.config
     let ex = m.head.experts[l]
@@ -242,11 +281,12 @@ needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver } fails { llmlab.pack.Pr
     let p = g.layers[l]
     let z = g.s
     let (used, ff) = (c.experts_used, c.expert_ff)
-    g.mul(w.router, p.router, z.x, z.route, n, c.experts, false)?
+    g.mul(w.router, p.router, z.x, z.route, n, c.experts, .Store)?
     g.add(z.route, p.router_bias, n * c.experts, c.experts)?
     // The numbers of the experts, and right after them their weights, so that one read gets both.
     let by = z.ids + n * used * 4
-    g.cuda.start("pick", n, 1, [z.route, z.ids, by, n, c.experts, used])?
+    let size = c.embd
+    g.cuda.start("pick", n * 256, 1, [z.route, z.ids, by, n, c.experts, used, g.table + l * c.experts * 8, z.x, z.both, z.mid, z.said, z.first, z.second, size, ff, ex.in_bytes])?
     let uses: Vec<Vec<llmlab.model.Use>> = []
     let x: Vec<f32> = []
     let lacking = false
@@ -268,13 +308,12 @@ needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver } fails { llmlab.pack.Pr
             g.cuda.get_f32(mut x, z.x)?
         }
     } else { g.hits += n * used }
-    g.cuda.start("plan", n * used, 1, [z.ids, g.table + l * c.experts * 8, z.x, z.both, z.mid, z.said, z.first, z.second, n, used, c.embd, ff, ex.in_bytes])?
     let fi = llmlab.kern.Fmt.from_code(ex.fmt_in) ?? .Full
     let fd = llmlab.kern.Fmt.from_code(ex.fmt_down) ?? .Full
-    g.cuda.start(program(fi), ff * 2, n * used, [z.first, 0, 0, 0, 0, c.embd, 0, 0])?
+    g.many(fi, z.first, ff * 2, c.embd, n * used)?
     let capped: u64 = if c.arch == "gpt-oss" { 1 } else { 0 }
     g.cuda.start("gate", n * used * ff, 1, [z.both, z.mid, z.ids, p.gate_bias, p.up_bias, n * used, ff, capped])?
-    g.cuda.start(program(fd), c.embd, n * used, [z.second, 0, 0, 0, 0, ff, 0, 0])?
+    g.many(fd, z.second, c.embd, ff, n * used)?
     if lacking {
         let parts: Vec<f32> = Vec.filled(n * used * c.embd, 0.0)
         let t = std.perf.now_ns()
@@ -289,10 +328,10 @@ needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver } fails { llmlab.pack.Pr
             }
         }
         g.cuda.put_f32(z.x, sum)?
-        g.add(z.h, z.x, n * c.embd, n * c.embd)?
+        g.add(if to.more != 0 { to.more } else { to.h }, z.x, n * c.embd, n * c.embd)?
         g.swap(m, mut s, l, uses)?
     }
-    g.cuda.start("gather", n * c.embd, 1, [z.said, by, z.ids, z.second, p.down_bias, z.h, n, used, c.embd])?
+    g.cuda.start("gather", n * c.embd, 1, [z.said, by, z.ids, z.second, p.down_bias, to.h, n, used, c.embd, to.more, to.give, to.streams, to.stride])?
 }
 
 /// Exchanges the hottest expert that was missing for the coldest one on the GPU, if it is clearly hotter. One for each layer and
@@ -329,7 +368,7 @@ fn Gpu.swap(mut g: Gpu, m: llmlab.model.Model, mut s: llmlab.model.Session, l: u
 }
 
 /// One pass. `h` has the embeddings of `n` tokens and `cs` the turns of their positions.
-fn Gpu.pass(mut g: Gpu, m: llmlab.model.Model, mut s: llmlab.model.Session, h: [f32], cs: [f32], first: u64, all: bool, mut out: Vec<f32>)
+fn Gpu.pass(mut g: Gpu, m: llmlab.model.Model, mut s: llmlab.model.Session, h: [f32], cs: [f32], first: u64)
 needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
     let c = m.head.config
     let n = h.len() / c.embd
@@ -340,14 +379,20 @@ needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver } fails { llmlab.pack.Pr
         g.normed(z.h, g.layers[l].attn_norm, z.x, n, c.embd, c.rms_eps)?
         g.attention(m, l, first, n)?
         g.normed(z.h, g.layers[l].ffn_norm, z.x, n, c.embd, c.rms_eps)?
-        if c.experts > 0 { g.mixture(m, mut s, l, n)? } else { g.dense(m, l, n)? }
+        if c.experts > 0 { g.mixture(m, mut s, l, n, Target { h: z.h, more: 0, give: 0, streams: 1, stride: 0 })? } else { g.dense(m, l, n)? }
     }
     g.normed(z.h, g.norm, z.x, n, c.embd, c.rms_eps)?
+}
+
+/// Reads the scores of the last of `n` tokens, or of all of them, whose vectors are in z.x.
+fn Gpu.scores(mut g: Gpu, m: llmlab.model.Model, n: u64, all: bool, mut out: Vec<f32>) needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
+    let c = m.head.config
+    let z = g.s
     // Scores go back a few tokens at a time, because there is one for each word of the vocabulary.
     let at = if all { 0 } else { n - 1 }
     while at < n {
         let k = std.num.min(16, n - at)
-        g.mul(m.output, g.output, z.x + at * c.embd * 4, z.scores, k, m.output.rows, false)?
+        g.mul(m.output, g.output, z.x + at * c.embd * 4, z.scores, k, m.output.rows, .Store)?
         let from = out.len()
         let size = k * m.output.rows
         llmlab.kern.size_f32(mut out, from + size)
@@ -366,12 +411,16 @@ needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver } fails { std.sys.IoErro
     let at: u64 = 0
     while at < tokens.len() {
         let end = std.num.min(tokens.len(), at + BATCH)
-        let h = m.embed(tokens[at..end])?
-        let cs = m.turned(s.kv.len, end - at)
+        let first = s.kv.len
         s.cache.tick(end - at)
         if !all { out.clear() }
-        let first = s.kv.len
-        g.pass(m, mut s, h, cs, first, all, mut out)?
+        if g.four.len() > 0 { llmlab.gpu4.pass(mut g, m, mut s, tokens[at..end], first)? }
+        else {
+            let h = m.embed(tokens[at..end])?
+            let cs = m.turned(first, end - at)
+            g.pass(m, mut s, h, cs, first)?
+        }
+        g.scores(m, end - at, all, mut out)?
         s.kv.len += end - at
         at = end
     }

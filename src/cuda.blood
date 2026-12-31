@@ -169,14 +169,17 @@ pub fn Cuda.wait(c: Cuda) needs { Driver } fails { llmlab.pack.Problem } { c.her
 /// Starts a program with at least `threads` threads for each of `jobs` jobs, and doesn't wait for it.
 pub fn Cuda.start(c: Cuda, name: str, threads: u64, jobs: u64, args: [u64]) needs { Driver } fails { llmlab.pack.Problem } {
     if threads == 0 || jobs == 0 { return }
-    if args.len() > ARGS || jobs > 65535 { fail llmlab.pack.Problem { message: "$name asks too much of the GPU" } }
+    if args.len() > ARGS { fail llmlab.pack.Problem { message: "$name asks too much of the GPU" } }
     for i in 0..c.programs.len() {
         if llmlab.ptx.NAMES[i] != name { continue }
         c.here()?
         // The driver copies the arguments before it returns, so the next program can use the same memory.
         let _ = Driver.copy(c.args, args, args.len() * 8)
         let blocks = ((threads + BLOCK - 1) / BLOCK).to_u32()
-        check(name, Driver.launch(c.launch, c.programs[i], blocks, jobs.to_u32(), 1, BLOCK.to_u32(), 1, 1, 0, 0, c.args + ARGS * 8, 0))?
+        // Products have the blocks for the same rows and different vectors side by side.
+        let (x, y) = if name.starts_with("mul_") { (jobs.to_u32(), blocks) } else { (blocks, jobs.to_u32()) }
+        if y > 65535 { fail llmlab.pack.Problem { message: "$name asks too much of the GPU" } }
+        check(name, Driver.launch(c.launch, c.programs[i], x, y, 1, BLOCK.to_u32(), 1, 1, 0, 0, c.args + ARGS * 8, 0))?
         return
     }
     fail llmlab.pack.Problem { message: "there is no GPU program $name" }

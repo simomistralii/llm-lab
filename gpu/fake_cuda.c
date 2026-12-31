@@ -20,9 +20,16 @@
 
 #define G
 #define BLOCK 256
-static __thread unsigned long long thread_, job_;
-#define THREAD thread_
-#define JOB job_
+static __thread unsigned long long lane_, block_x, block_y;
+static int backward;
+#define LANE lane_
+#define THREAD (block_x * BLOCK + lane_)
+#define JOB block_y
+#define BLOCK_X block_x
+#define PART (block_y * BLOCK + lane_)
+#define VECTOR block_x
+#define SHARED(type, name, n) static __thread type name[n]
+#define THREADS for (int k_ = 0; k_ < BLOCK && (lane_ = backward ? BLOCK - 1 - k_ : k_, 1); k_++)
 #define INLINE static inline __attribute__((always_inline))
 #define KERNEL(name, ...) static void name(__VA_ARGS__)
 INLINE float wide(unsigned short x) { return _cvtsh_ss(x); }
@@ -37,7 +44,7 @@ INLINE unsigned short narrow(float x) { return _cvtss_sh(x, 0); }
 typedef int R;
 static size_t used, total = 4096ull << 20;
 static struct { u64 at, size; void *base; size_t whole; } pieces[4096];
-static int count, backward;
+static int count;
 
 EXPORT R cuInit(unsigned f) {
     const char *mb = getenv("FAKE_CUDA_MB");
@@ -82,45 +89,59 @@ EXPORT R cuModuleLoadData(void **m, const char *text) { return *m = (void *)1, s
 #define P(i) ((void *)*(u64 *)a[i])
 #define N(i) (*(u64 *)a[i])
 #define F(i) (*(double *)a[i])
-#define MUL(name) static void run_##name(void **a) { name(P(0), P(1), P(2), P(3), N(4), N(5), N(6), N(7)); }
+#define MUL(name) static void run_##name(void **a) { name(P(0), P(1), P(2), P(3), N(4), N(5), N(6), N(7), N(8), P(9), N(10), N(11), N(12)); }
 MUL(mul_full) MUL(mul_nib) MUL(mul_knib) MUL(mul_mx) MUL(mul_byte) MUL(mul_half) MUL(mul_five) MUL(mul_three) MUL(mul_two)
+MUL(mul_short) MUL(mul_brain) MUL(mul_curve) MUL(mul_bent)
 static void run_add(void **a) { add(P(0), P(1), N(2), N(3)); }
-static void run_squares(void **a) { squares(P(0), P(1), N(2), N(3)); }
-static void run_norm(void **a) { norm(P(0), P(1), P(2), P(3), N(4), N(5), F(6)); }
+static void run_norm(void **a) { norm(P(0), P(1), P(2), N(3), N(4), N(5), F(6)); }
 static void run_short_norm(void **a) { short_norm(P(0), P(1), P(2), N(3), N(4), F(5)); }
 static void run_turn(void **a) { turn(P(0), P(1), N(2), N(3), N(4), N(5)); }
 static void run_keep(void **a) { keep(P(0), P(1), P(2), P(3), P(4), N(5), N(6), N(7), N(8), N(9), N(10)); }
-static void run_match(void **a) { match(P(0), P(1), P(2), N(3), N(4), N(5), N(6), N(7), N(8), N(9), F(10), N(11)); }
-static void run_mix(void **a) { mix(P(0), P(1), P(2), N(3), N(4), N(5), N(6), N(7), N(8)); }
-static void run_blend(void **a) { blend(P(0), P(1), P(2), N(3), N(4), N(5), N(6)); }
-static void run_pick(void **a) { pick(P(0), P(1), P(2), N(3), N(4), N(5)); }
-static void run_plan(void **a) { plan(P(0), P(1), P(2), P(3), P(4), P(5), P(6), P(7), N(8), N(9), N(10), N(11), N(12)); }
+static void run_match(void **a) { match(P(0), P(1), P(2), N(3), N(4), N(5), N(6), N(7), N(8), N(9), F(10), N(11), P(12)); }
+static void run_mix(void **a) { mix(P(0), P(1), P(2), N(3), N(4), N(5), N(6), N(7), N(8), P(9)); }
+static void run_blend(void **a) { blend(P(0), P(1), P(2), N(3), N(4), N(5), N(6), P(7)); }
+static void run_pick(void **a) { pick(P(0), P(1), P(2), N(3), N(4), N(5), P(6), P(7), P(8), P(9), P(10), P(11), P(12), N(13), N(14), N(15)); }
 static void run_gate(void **a) { gate(P(0), P(1), P(2), P(3), P(4), N(5), N(6), N(7)); }
-static void run_gather(void **a) { gather(P(0), P(1), P(2), P(3), P(4), P(5), N(6), N(7), N(8)); }
+static void run_gather(void **a) { gather(P(0), P(1), P(2), P(3), P(4), P(5), N(6), N(7), N(8), P(9), P(10), N(11), N(12)); }
+static void run_take(void **a) { take(P(0), P(1), P(2), N(3), N(4), N(5)); }
+static void run_conv(void **a) { conv(P(0), P(1), P(2), P(3), N(4), N(5), N(6), N(7), N(8), N(9), N(10), N(11), N(12)); }
+static void run_save(void **a) { save(P(0), P(1), N(2), N(3), N(4), N(5), N(6)); }
+static void run_learn(void **a) { learn(P(0), P(1), P(2), P(3), P(4), P(5), N(6), N(7), N(8), N(9), N(10), N(11), F(12)); }
+static void run_close(void **a) { close(P(0), P(1), P(2), P(3), N(4), N(5), N(6), N(7), F(8)); }
+static void run_ready(void **a) { ready(P(0), P(1), P(2), P(3), N(4), N(5), N(6), N(7), N(8), F(9)); }
+static void run_keep_ready(void **a) { keep_ready(P(0), P(1), P(2), P(3), P(4), P(5), N(6), N(7), N(8), N(9), N(10), N(11), F(12)); }
+static void run_pool(void **a) { pool(P(0), P(1), P(2), P(3), P(4), N(5), N(6), N(7), N(8), N(9), N(10), F(11)); }
+static void run_score(void **a) { score(P(0), P(1), P(2), N(3), N(4), N(5), N(6), N(7), N(8)); }
+static void run_choose(void **a) { choose(P(0), P(1), N(2), N(3), N(4), N(5), N(6), N(7)); }
+static void run_shared_gate(void **a) { shared_gate(P(0), P(1), P(2), P(3), N(4), N(5), N(6)); }
+static void run_say(void **a) { say(P(0), P(1), P(2), P(3), P(4), P(5), P(6), N(7), N(8), N(9), F(10)); }
 
-#define K(name) { #name, run_##name }
-static struct { const char *name; void (*run)(void **); } kernels[] = {
-    K(mul_full), K(mul_nib), K(mul_knib), K(mul_mx), K(mul_byte), K(mul_half), K(mul_five), K(mul_three), K(mul_two), K(add), K(squares), K(norm), K(short_norm), K(turn), K(keep), K(match), K(mix), K(blend),
-    K(pick), K(plan), K(gate), K(gather),
+// Kernels with parts go through the threads of a block themselves.
+#define K(name) { #name, run_##name, 0 }
+#define W(name) { #name, run_##name, 1 }
+typedef struct { const char *name; void (*run)(void **); int whole; } Kernel;
+static Kernel kernels[] = {
+    W(mul_full), W(mul_nib), W(mul_knib), W(mul_mx), W(mul_byte), W(mul_half), W(mul_five), W(mul_three), W(mul_two), W(mul_short), W(mul_brain), W(mul_curve), W(mul_bent),
+    K(add), W(norm), K(short_norm), K(turn), K(keep), K(match), K(mix), K(blend), W(pick), K(gate), K(gather),
+    K(take), K(conv), K(save), K(learn), K(close), K(ready), K(keep_ready), W(pool), K(score), W(choose), W(shared_gate), W(say),
 };
 
 EXPORT R cuModuleGetFunction(void **f, void *m, const char *name) {
     for (size_t i = 0; i < sizeof kernels / sizeof *kernels; i++)
-        if (!strcmp(kernels[i].name, name)) return *f = kernels[i].run, 0;
+        if (!strcmp(kernels[i].name, name)) return *f = &kernels[i], 0;
     return 500;
 }
 
 EXPORT R cuLaunchKernel(void *f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned shared, void *stream, void **a, void **extra) {
     if (bx != BLOCK || by != 1 || bz != 1 || gz != 1 || !gx || !gy) return 1;
-    void (*run)(void **) = f;
+    Kernel *k = f;
 #pragma omp parallel for schedule(static)
-    for (long long k = 0; k < (long long)gx * gy; k++) {
-        long long i = backward ? (long long)gx * gy - 1 - k : k;
-        job_ = i / gx;
-        for (int t = 0; t < BLOCK; t++) {
-            thread_ = (u64)(i % gx) * BLOCK + (backward ? BLOCK - 1 - t : t);
-            run(a);
-        }
+    for (long long i = 0; i < (long long)gx * gy; i++) {
+        long long at = backward ? (long long)gx * gy - 1 - i : i;
+        block_x = at % gx;
+        block_y = at / gx;
+        if (k->whole) k->run(a);
+        else THREADS k->run(a);
     }
     return 0;
 }
