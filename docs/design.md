@@ -37,7 +37,7 @@ Nothing on this page was measured on that laptop.
 
 **The same bytes everywhere.** The card gets the packed weights as they are in the file, so an expert moves between SSD, RAM and card without any work. A thread computes one row, and asks for 256 columns of weights before it needs the first, because the card's memory takes long to answer.
 
-**Every thread works alone.** There are no barriers, shared memory or atomics. That costs a few more programs per layer, but the same source runs on a processor, so everything can be tested without a card: `gpu/fake_cuda.c` has the driver's functions, ends the program when a thread leaves its memory, and can run threads backwards.
+**Every thread works alone.** There are no barriers, shared memory or atomics. That costs a few more programs per layer, but the same source runs on a processor, so everything can be tested without a card: `gpu/fake_cuda.c` has the driver's functions, ends the program when a thread leaves its memory, fills new memory with values that aren't numbers, and can run threads backwards.
 
 **Three places for experts.** The card starts with the same number of experts of each layer. In a layer that has all of its experts there, nothing waits. Otherwise the processor reads which experts were picked, computes the missing ones from RAM or the SSD while the card computes its own, and sends back one sum. After that, the hottest missing expert changes places with the coldest one on the card if it was used twice as much.
 

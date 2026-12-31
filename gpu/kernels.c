@@ -324,6 +324,8 @@ KERNEL(mix, const G float *match, const G u16 *vs, G float *part, u64 n, u64 hea
     vs += ((h % heads) / share * room + span * SPAN) * dim;
     float s = 0.0f;
     for (int c = 0; c < SPAN; c++) {
+        // Behind the newest token nothing was ever stored, and 0 times whatever is there may not be 0.
+        if (match[c] == NEVER) continue;
         float e = exp1(match[c] - best);
         s = j == 1 ? s + e : fma1(e, wide(vs[c * dim + j - 2]), s);
     }

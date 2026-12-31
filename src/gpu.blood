@@ -122,6 +122,7 @@ needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver, llmlab.cuda.Unix, llmla
         l.cuda.put_u64(at, [p.q, s.x, s.q, w.q.rows, p.k, s.x, s.k, w.k.rows, p.v, s.x, s.v, w.v.rows])?
         layers[i].three = at
     }
+    if limit < l.used { fail llmlab.pack.Problem { message: "the GPU needs at least ${l.used / 1048576 + 1} MB for this model and context" } }
     let count = c.layers * c.experts
     let g = Gpu {
         cuda: move l.cuda, layers: move layers, norm, output, s, room, here: Vec.filled(count, 0), table: 0, base: 0, stride: 0, slots: [],
@@ -130,7 +131,6 @@ needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver, llmlab.cuda.Unix, llmla
     if count == 0 { return move g }
     g.table = g.cuda.reserve("the experts", count * 8)?
     g.stride = m.head.stride()
-    if limit < l.used { fail llmlab.pack.Problem { message: "the GPU needs at least ${l.used / 1048576 + 1} MB for this model and context" } }
     let left = limit - l.used
     let fit = std.num.min(count, left / g.stride)
     if fit > 0 { g.base = g.cuda.reserve("the experts", fit * g.stride)? }

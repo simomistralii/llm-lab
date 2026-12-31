@@ -1,7 +1,8 @@
 // A stand-in for NVIDIA's driver that runs the same kernels on the processor, to test everything around them without a GPU.
 //
 // It has the few functions that src/cuda.blood uses. A thread that touches memory beyond the end of what was reserved ends the
-// program, because an unmapped page follows each piece.
+// program, because an unmapped page follows each piece. New memory is full of numbers that aren't any, so what reads it before
+// something was written there spoils the result.
 //
 //   cc -O2 -mavx2 -mfma -mf16c -fopenmp -shared -fPIC -o libcuda.so.1 gpu/fake_cuda.c -lm
 //   LD_LIBRARY_PATH=. ./llm-lab run model.llm -p "..." --gpu
@@ -50,7 +51,7 @@ EXPORT R cuDevicePrimaryCtxRetain(void **c, int d) { return *c = (void *)1, 0; }
 EXPORT R cuCtxSetCurrent(void *c) { return 0; }
 EXPORT R cuCtxSynchronize(void) { return 0; }
 EXPORT R cuMemGetInfo_v2(size_t *free_, size_t *all) { return *free_ = total - used, *all = total, 0; }
-EXPORT R cuMemAllocHost_v2(void **p, size_t n) { return *p = malloc(n), 0; }
+EXPORT R cuMemAllocHost_v2(void **p, size_t n) { return *p = memset(malloc(n), 0xff, n), 0; }
 
 EXPORT R cuMemAlloc_v2(u64 *at, size_t n) {
     if (used + n > total || count == 4096) return 2;
@@ -63,6 +64,7 @@ EXPORT R cuMemAlloc_v2(u64 *at, size_t n) {
     mprotect(b + whole, page, PROT_NONE);
     *at = (u64)b + (whole - n) / 16 * 16;  // The end of the piece is next to the page that can't be touched.
 #endif
+    memset((void *)*at, 0xff, n);  // A real card's memory holds anything. Read as a number, this is none.
     pieces[count].at = *at, pieces[count].size = n, count++;
     used += n;
     return 0;
