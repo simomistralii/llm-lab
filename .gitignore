@@ -1,0 +1,6 @@
+.blood/
+*.gguf
+*.llm
+*.llm.part
+__pycache__/
+/llm-lab

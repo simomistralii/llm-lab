@@ -1,0 +1,465 @@
+/// The engine's own file: the weights of a GGUF model in the order that the kernels and the disk like.
+///
+/// - Each expert of a mixture is one piece, so a miss costs one read instead of three far apart.
+/// - Every piece starts at a multiple of 4,096 bytes.
+/// - The tokenizer is stored as the tables that it uses, so nothing is built when a model is opened.
+///
+/// Layout: 8 bytes of magic, the length of the header as `u64`, the header as JSON, then the pieces.
+namespace llmlab.pack
+
+pub const MAGIC: [u8; 8] = [76, 76, 77, 76, 65, 66, 48, 49]
+const ALIGN: u64 = 4096
+
+/// What went wrong, for the person who runs the program.
+pub struct Problem { message: str }
+
+@derive(std.Json)
+pub struct Config {
+    arch: str,
+    layers: u64,
+    embd: u64,
+    heads: u64,
+    kv_heads: u64,
+    head_dim: u64,
+    ff: u64,
+    vocab: u64,
+    experts: u64,
+    experts_used: u64,
+    expert_ff: u64,
+    rms_eps: f64,
+    rope_base: f64,
+    /// YaRN: 0 without it, else how many times longer than `rope_orig` the context may be.
+    yarn: f64,
+    /// What YaRN multiplies queries and keys with.
+    yarn_size: f64,
+    rope_orig: u64,
+    /// Linear scaling of positions: 1 without it.
+    rope_linear: f64,
+    /// Layers whose tokens see only the last `window` tokens: all but every `window_every`th. 0 without a window.
+    window: u64,
+    window_every: u64,
+    train_ctx: u64,
+    name: str,
+}
+
+@derive(std.Json)
+pub struct Vocab {
+    pre: str,
+    bos: i64,
+    eos: i64,
+    eot: i64,
+    add_bos: bool,
+    template: str,
+    /// Where the tables are: ends of the texts (`u32`), the texts, the kinds (`u8`), the tokens of single bytes
+    /// (`u32`), and the merges as a hash table of 16-byte slots.
+    ends: Piece,
+    texts: Piece,
+    kinds: Piece,
+    singles: Piece,
+    merges: Piece,
+    /// Numbers of ordinary tokens (`u32`) at the hash of their text.
+    words: Piece,
+}
+
+@derive(std.Json, Copy)
+pub struct Piece { at: u64, len: u64 }
+
+/// `Matrix.fmt` of norms and biases, which are stored as rows of `f32`.
+pub const PLAIN: u64 = 100
+
+@derive(std.Json)
+pub struct Matrix { name: str, fmt: u64, rows: u64, cols: u64, piece: Piece }
+
+/// The experts of a layer: gate and up projection as one matrix, then the down projection.
+@derive(std.Json, Copy)
+pub struct Experts { layer: u64, at: u64, stride: u64, fmt_in: u64, fmt_down: u64, in_bytes: u64, bytes: u64 }
+
+@derive(std.Json)
+pub struct Header {
+    config: Config,
+    vocab: Vocab,
+    matrices: Vec<Matrix>,
+    experts: Vec<Experts>,
+    /// The token embeddings as the GGUF file had them. The engine reads the rows it needs.
+    embd_kind: u32,
+    embd: Piece,
+}
+
+pub fn Header.empty() -> Header {
+    let p = Piece { at: 0, len: 0 }
+    Header {
+        config: Config { arch: "", layers: 0, embd: 0, heads: 0, kv_heads: 0, head_dim: 0, ff: 0, vocab: 0, experts: 0, experts_used: 0, expert_ff: 0,
+            rms_eps: 0.0, rope_base: 0.0, yarn: 0.0, yarn_size: 1.0, rope_orig: 0, rope_linear: 1.0, window: 0, window_every: 2, train_ctx: 0, name: "" },
+        vocab: Vocab { pre: "", bos: -1, eos: -1, eot: -1, add_bos: false, template: "", ends: p, texts: p, kinds: p, singles: p, merges: p, words: p },
+        matrices: [], experts: [], embd_kind: 0, embd: p,
+    }
+}
+
+pub fn Header.find(h: Header, name: str) -> Option<u64> {
+    for i in 0..h.matrices.len() { if h.matrices[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Reads exactly `len` bytes.
+pub fn read(fd: std.os.Fd, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let b = std.bytes.Bytes.with_capacity(len)
+    read_to(fd, at, len, mut b)?
+    move b
+}
+
+/// `read` into a buffer whose memory is used again.
+pub fn read_to(fd: std.os.Fd, at: u64, len: u64, mut b: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    b.clear()
+    while b.len() < len {
+        let got = std.sys.Fs.read_at(fd, at + b.len(), len - b.len(), mut b)?
+        if got == 0 { fail Problem { message: "the file ends too early" } }
+    }
+}
+
+pub fn open_header(fd: std.os.Fd) -> Header needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let start = read(fd, 0, 16)?
+    let b = start.view_of()
+    for i in 0..8u64 { if b[i] != MAGIC[i] { fail Problem { message: "not a packed model: run `llm-lab pack model.gguf model.llm` first" } } }
+    let len: u64 = 0
+    for i in 0..8u64 { len = len | (b[8 + i].to_u64() << (i * 8).to_u32()) }
+    if len > 67108864 { fail Problem { message: "the header is too large" } }
+    let text = read(fd, 16, len)?
+    std.json.decode_bytes<Header>(text.view_of()) catch { _ => fail Problem { message: "the header is damaged" } }
+}
+
+/// A GGUF file that is being read.
+struct Source { fd: std.os.Fd, head: Vec<u8>, info: gguf.Info, tensors: Map<str, gguf.TensorInfo> }
+
+fn Source.u64_or(s: Source, key: str, other: u64) -> u64 {
+    if gguf.get_u32(s.head, key) is .Some(x) { return x.to_u64() }
+    gguf.get_u64(s.head, key) ?? other
+}
+
+fn Source.need(s: Source, arch: str, key: str) -> u64 fails { Problem } {
+    let v = s.u64_or("$arch.$key", std.u64.MAX)
+    if v == std.u64.MAX { fail Problem { message: "the model file has no $arch.$key" } }
+    v
+}
+
+fn Source.text(s: Source, key: str) -> str { gguf.get_str(s.head, key) ?? "" }
+
+fn Source.token(s: Source, key: str) -> i64 {
+    if gguf.get_u32(s.head, key) is .Some(x) { x.to_i64() } else { -1 }
+}
+
+fn open_gguf(path: str) -> Source needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let want: u64 = 4194304
+    while true {
+        let head = read(fd, 0, std.num.min(want, size))?.into_vec()
+        let info = gguf.inspect_strict(head, size)
+        if info.is_ok() {
+            let tensors: Map<str, gguf.TensorInfo> = Map.new()
+            let it = gguf.TensorIter.new(info)
+            while it.next(head) is .Some(t) { tensors.insert(t.name.to_str(head) ?? "", t) }
+            return Source { fd: move fd, head: move head, info, tensors: move tensors }
+        }
+        if info.status != .NeedMoreBytes || want >= size { fail Problem { message: "not a valid GGUF file (${info.status})" } }
+        want *= 4
+    }
+    fail Problem { message: "not a valid GGUF file" }
+}
+
+struct Writer { fd: std.os.Fd, at: u64 }
+
+fn Writer.put(mut w: Writer, b: [u8]) -> Piece needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = (w.at + ALIGN - 1) / ALIGN * ALIGN
+    let _ = std.sys.Fs.write_at(w.fd, at, b)?
+    w.at = at + b.len()
+    Piece { at, len: b.len() }
+}
+
+fn config(s: Source) -> Config fails { Problem } {
+    let a = s.text("general.architecture")
+    let known = match a { "llama" | "qwen2" | "qwen3" | "qwen3moe" | "gpt-oss" => true, _ => false }
+    if !known { fail Problem { message: "the architecture $a isn't supported yet" } }
+    let embd = s.need(a, "embedding_length")?
+    let heads = s.need(a, "attention.head_count")?
+    let train = s.need(a, "context_length")?
+    let vocab = s.tensors.get("token_embd.weight") catch { _ => fail Problem { message: "the model has no token_embd.weight" } }
+    let scaling = s.text("$a.rope.scaling.type")
+    let factor = (gguf.get_f32(s.head, "$a.rope.scaling.factor") ?? 1.0).to_f64()
+    if scaling != "" && scaling != "none" && scaling != "yarn" && scaling != "linear" { fail Problem { message: "RoPE scaling $scaling isn't supported yet" } }
+    if s.tensors.contains("rope_freqs.weight") { fail Problem { message: "RoPE factors (Llama 3.1 and newer) aren't supported yet" } }
+    let experts = s.u64_or("$a.expert_count", 0)
+    if experts > 0 && a != "qwen3moe" && a != "gpt-oss" { fail Problem { message: "a mixture of experts in $a isn't supported yet" } }
+    let ff = s.u64_or("$a.feed_forward_length", 0)
+    let used = s.u64_or("$a.expert_used_count", 0)
+    Config {
+        layers: s.need(a, "block_count")?, embd, heads,
+        kv_heads: s.u64_or("$a.attention.head_count_kv", heads),
+        head_dim: s.u64_or("$a.attention.key_length", embd / heads),
+        ff, vocab: vocab.dims[1], experts, experts_used: used,
+        expert_ff: s.u64_or("$a.expert_feed_forward_length", if used > 0 { ff / used } else { 0 }),
+        rms_eps: (gguf.get_f32(s.head, "$a.attention.layer_norm_rms_epsilon") ?? 0.000001).to_f64(),
+        rope_base: (gguf.get_f32(s.head, "$a.rope.freq_base") ?? 10000.0).to_f64(),
+        yarn: if scaling == "yarn" { factor } else { 0.0 },
+        yarn_size: if scaling == "yarn" && factor > 1.0 {
+            (1.0 + 0.1 * factor.ln()) * (gguf.get_f32(s.head, "$a.rope.scaling.attn_factor") ?? 1.0).to_f64()
+        } else { 1.0 },
+        rope_orig: s.u64_or("$a.rope.scaling.original_context_length", train),
+        rope_linear: if scaling == "linear" { factor } else { 1.0 },
+        window: if a == "gpt-oss" { s.u64_or("$a.attention.sliding_window", 0) } else { 0 },
+        window_every: 2, train_ctx: train, name: s.text("general.name"), arch: move a,
+    }
+}
+
+/// The byte that GPT-2's visible stand-in `c` means.
+fn plain_byte(c: u32) -> Option<u8> {
+    if (c >= 33 && c <= 126) || (c >= 161 && c <= 172) || (c >= 174 && c <= 255) { return .Some(c.to_u8()) }
+    if c < 256 || c > 323 { return .None }
+    let n = c - 256
+    // Bytes 0 to 32, 127 to 160 and 173, in this order.
+    .Some(if n < 33 { n } else if n < 67 { n - 33 + 127 } else { 173 }.to_u8())
+}
+
+pub fn slot_of(left: u32, right: u32, mask: u64) -> u64 {
+    let k = (left.to_u64() << 32) | right.to_u64()
+    (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20) & mask
+}
+
+@overflow(wrap)
+pub fn hash_of(b: [u8]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    for x in b { h = (h ^ x.to_u64()) * 0x0000_0100_0000_01B3 }
+    h ^ (h >> 29)
+}
+
+fn vocab(s: Source, mut w: Writer) -> Vocab needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let kind = s.text("tokenizer.ggml.model")
+    if kind != "gpt2" { fail Problem { message: "the tokenizer $kind isn't supported yet, only BPE (gpt2)" } }
+    let list = gguf.get_array_info(s.head, "tokenizer.ggml.tokens") ?? fail Problem { message: "the model has no tokens" }
+    let ends: Vec<u8> = []
+    let texts: Vec<u8> = []
+    let kinds: Vec<u8> = []
+    let ids: Map<str, u32> = Map.new()
+    let singles: Vec<u32> = Vec.filled(256, std.u32.MAX)
+    let types = gguf.get_array_info(s.head, "tokenizer.ggml.token_type")
+    let pos = list.data_offset
+    for i in 0..list.count {
+        let r = gguf.read_str_span(s.head, pos, 1048576) ?? fail Problem { message: "a token is damaged" }
+        pos = r.next
+        let t = r.span.to_str(s.head) ?? fail Problem { message: "a token isn't UTF-8" }
+        let k: u8 = 1
+        if types is .Some(a) { k = s.head[a.data_offset + i * 4] }
+        let from = texts.len()
+        if k == 3 || k == 4 { texts.push_bytes(std.bytes.of_str(t)) }
+        else { for c in t.chars() { let u: u32 = c; if plain_byte(u) is .Some(b) { texts.push(b) } else { texts.push_bytes(std.bytes.of_str(t)); break } } }
+        if texts.len() == from + 1 && k == 1 { singles[texts[from].to_u64()] = i.to_u32() }
+        ends.push_u32_le(texts.len().to_u32())
+        kinds.push(k)
+        ids.insert(move t, i.to_u32())
+    }
+    let merges = gguf.get_array_info(s.head, "tokenizer.ggml.merges") ?? fail Problem { message: "the model has no merges" }
+    let slots: u64 = 16
+    while slots < merges.count * 2 { slots *= 2 }
+    let table: Vec<u8> = Vec.filled(slots * 16, 255)
+    pos = merges.data_offset
+    for rank in 0..merges.count {
+        let r = gguf.read_str_span(s.head, pos, 1048576) ?? fail Problem { message: "a merge is damaged" }
+        pos = r.next
+        let t = r.span.to_str(s.head) ?? fail Problem { message: "a merge isn't UTF-8" }
+        let gap = t.find_from(" ", 1) catch { _ => fail Problem { message: "a merge has no space" } }
+        let (a, b) = (t[0..gap].clone(), t[gap + 1..t.len()].clone())
+        let whole = a.clone()
+        whole.push(b)
+        if ids.lookup(a) is .Some(left) && ids.lookup(b) is .Some(right) && ids.lookup(whole) is .Some(made) {
+            let at = slot_of(left, right, slots - 1)
+            while table[at * 16 + 15] != 255 { at = (at + 1) & (slots - 1) }
+            table.put_u32_le(at * 16, left)
+            table.put_u32_le(at * 16 + 4, right)
+            table.put_u32_le(at * 16 + 8, rank.to_u32())
+            table.put_u32_le(at * 16 + 12, made)
+        }
+    }
+    let width: u64 = 16
+    while width < list.count * 2 { width *= 2 }
+    let words: Vec<u32> = Vec.filled(width, std.u32.MAX)
+    let from: u64 = 0
+    let r = std.bytes.Reader.new(ends)
+    for i in 0..list.count {
+        let to = (r.u32_le() ?? 0).to_u64()
+        if kinds[i] == 1 {
+            let at = hash_of(texts[from..to]) & (width - 1)
+            while words[at] != std.u32.MAX { at = (at + 1) & (width - 1) }
+            words[at] = i.to_u32()
+        }
+        from = to
+    }
+    let found: Vec<u8> = []
+    for x in words { found.push_u32_le(x) }
+    let one: Vec<u8> = []
+    for x in singles { one.push_u32_le(x) }
+    let pre = s.text("tokenizer.ggml.pre")
+    Vocab {
+        bos: s.token("tokenizer.ggml.bos_token_id"), eos: s.token("tokenizer.ggml.eos_token_id"), eot: s.token("tokenizer.ggml.eot_token_id"),
+        // Vocabularies that start with a special token unless told otherwise, as in llama.cpp.
+        add_bos: gguf.get_bool(s.head, "tokenizer.ggml.add_bos_token") ?? (pre == "llama-bpe" || pre == "llama3"),
+        template: s.text("tokenizer.chat_template"), pre: move pre,
+        ends: w.put(ends)?, texts: w.put(texts)?, kinds: w.put(kinds)?, singles: w.put(one)?, merges: w.put(table)?, words: w.put(found)?,
+    }
+}
+
+/// Bytes of GGUF weights to convert at a time.
+const SLAB: u64 = 268435456
+
+/// Packs `rows` rows that start at `at` in the GGUF file, a slab at a time.
+fn matrix(s: Source, mut w: Writer, name: str, t: gguf.TensorInfo) -> Matrix
+needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Problem, llmlab.repack.Unsupported } {
+    let cols = t.dims[0]
+    let rows = t.dims[1]
+    let f = llmlab.repack.target(t.elem_type)?
+    let each = llmlab.repack.row_bytes(t.elem_type, cols)?
+    let base = s.info.data_offset + t.offset
+    let start = (w.at + ALIGN - 1) / ALIGN * ALIGN
+    let step = std.num.max(1, SLAB / (each * 8)) * 8
+    let from: u64 = 0
+    w.at = start
+    while from < rows {
+        let n = std.num.min(step, rows - from)
+        let src = read(s.fd, base + from * each, n * each)?
+        let out: Vec<u8> = Vec.filled(f.bytes(n, cols), 0)
+        let bytes = src.view_of()
+        let bad = std.sync.Atomic.new(false)
+        std.tasks.par_for_chunks_mut(mut out, f.group_bytes(cols) * 8) { i, mut c =>
+            let r = std.num.min(64, n - i * 64)
+            llmlab.repack.matrix(t.elem_type, bytes[i * 64 * each..(i * 64 + r) * each], r, cols, mut c) catch { _ => bad.store(true, .Relaxed) }
+        }
+        if bad.load(.Relaxed) { fail Problem { message: "$name can't be packed" } }
+        let _ = std.sys.Fs.write_at(w.fd, w.at, out)?
+        w.at += out.len()
+        from += n
+    }
+    Matrix { name: name.clone(), fmt: f.code(), rows, cols, piece: Piece { at: start, len: w.at - start } }
+}
+
+fn plain(s: Source, mut w: Writer, name: str, t: gguf.TensorInfo) -> Matrix
+needs { std.sys.Fs } fails { std.sys.IoError, Problem, llmlab.repack.Unsupported } {
+    let n = t.dims[0] * t.dims[1]
+    let src = read(s.fd, s.info.data_offset + t.offset, t.byte_len)?
+    let v: Vec<f32> = Vec.filled(n, 0.0)
+    llmlab.repack.to_f32(t.elem_type, src.view_of(), mut v)?
+    let out: Vec<u8> = []
+    for x in v { out.push_u32_le(x.to_bits()) }
+    Matrix { name: name.clone(), fmt: PLAIN, rows: t.dims[1], cols: t.dims[0], piece: w.put(out)? }
+}
+
+/// Where the experts of a tensor are.
+@derive(Copy) struct Slices { at: u64, each: u64, kind: u32, rows: u64, cols: u64 }
+
+fn slices(s: Source, name: str) -> Slices fails { Problem, llmlab.repack.Unsupported } {
+    let t = s.tensors.get(name) catch { _ => fail Problem { message: "the model has no $name" } }
+    let each = llmlab.repack.row_bytes(t.elem_type, t.dims[0])? * t.dims[1]
+    Slices { at: s.info.data_offset + t.offset, each, kind: t.elem_type, rows: t.dims[1], cols: t.dims[0] }
+}
+
+fn experts(s: Source, mut w: Writer, layer: u64, count: u64) -> Experts
+needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Problem, llmlab.repack.Unsupported } {
+    let gate = slices(s, "blk.$layer.ffn_gate_exps.weight")?
+    let up = slices(s, "blk.$layer.ffn_up_exps.weight")?
+    let down = slices(s, "blk.$layer.ffn_down_exps.weight")?
+    let fi = llmlab.repack.target(gate.kind)?
+    let fd = llmlab.repack.target(down.kind)?
+    if gate.kind != up.kind || gate.rows % 8 != 0 { fail Problem { message: "layer $layer has experts of a shape that isn't supported yet" } }
+    let half = fi.bytes(gate.rows, gate.cols)
+    let bytes = half * 2 + fd.bytes(down.rows, down.cols)
+    let stride = (bytes + ALIGN - 1) / ALIGN * ALIGN
+    let start = (w.at + ALIGN - 1) / ALIGN * ALIGN
+    let batch = std.num.max(1, std.num.min(count, SLAB / stride))
+    let e: u64 = 0
+    while e < count {
+        let n = std.num.min(batch, count - e)
+        let a = read(s.fd, gate.at + e * gate.each, n * gate.each)?
+        let b = read(s.fd, up.at + e * up.each, n * up.each)?
+        let c = read(s.fd, down.at + e * down.each, n * down.each)?
+        let (va, vb, vc) = (a.view_of(), b.view_of(), c.view_of())
+        let out: Vec<u8> = Vec.filled(n * stride, 0)
+        let bad = std.sync.Atomic.new(false)
+        std.tasks.par_for_chunks_mut(mut out, stride) { i, mut o =>
+            llmlab.repack.matrix(gate.kind, va[i * gate.each..(i + 1) * gate.each], gate.rows, gate.cols, mut o[0..half]) catch { _ => bad.store(true, .Relaxed) }
+            llmlab.repack.matrix(up.kind, vb[i * up.each..(i + 1) * up.each], up.rows, up.cols, mut o[half..half * 2]) catch { _ => bad.store(true, .Relaxed) }
+            llmlab.repack.matrix(down.kind, vc[i * down.each..(i + 1) * down.each], down.rows, down.cols, mut o[half * 2..bytes]) catch { _ => bad.store(true, .Relaxed) }
+        }
+        if bad.load(.Relaxed) { fail Problem { message: "the experts of layer $layer can't be packed" } }
+        let _ = std.sys.Fs.write_at(w.fd, start + e * stride, out)?
+        e += n
+    }
+    w.at = start + count * stride
+    Experts { layer, at: start, stride, fmt_in: fi.code(), fmt_down: fd.code(), in_bytes: half * 2, bytes }
+}
+
+/// Room for the header at the start of the file.
+const HEAD_ROOM: u64 = 4194304
+
+/// Writes the GGUF model at `from` as a packed model to `to`.
+pub fn convert(from: str, to: str) -> Header
+needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Problem, llmlab.repack.Unsupported } {
+    let s = open_gguf(from)?
+    defer s.close()
+    let part = "$to.part"
+    let h = fill(s, part)?
+    std.sys.Fs.rename(part, to)?
+    move h
+}
+
+fn Source.close(move s: Source) needs { std.sys.Fs } {
+    let Source { fd, .. } = move s
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn Writer.close(move w: Writer) needs { std.sys.Fs } {
+    let Writer { fd, .. } = move w
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn fill(s: Source, part: str) -> Header
+needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Problem, llmlab.repack.Unsupported } {
+    let c = config(s)?
+    let w = Writer { fd: std.sys.Fs.open(part, .Truncate)?, at: HEAD_ROOM }
+    defer w.close()
+    let v = vocab(s, mut w)?
+    let list: Vec<Matrix> = []
+    let ex: Vec<Experts> = []
+    let e = s.tensors.get("token_embd.weight") catch { _ => fail Problem { message: "the model has no token_embd.weight" } }
+    let raw = llmlab.repack.row_bytes(e.elem_type, e.dims[0])? * e.dims[1]
+    let embd = Piece { at: (w.at + ALIGN - 1) / ALIGN * ALIGN, len: raw }
+    w.at = embd.at
+    let done: u64 = 0
+    while done < raw {
+        let b = read(s.fd, s.info.data_offset + e.offset + done, std.num.min(SLAB, raw - done))?
+        let _ = std.sys.Fs.write_at(w.fd, w.at, b.view_of())?
+        w.at += b.len()
+        done += b.len()
+    }
+    let it = gguf.TensorIter.new(s.info)
+    while it.next(s.head) is .Some(t) {
+        let name = t.name.to_str(s.head) ?? ""
+        if name.ends_with("_exps.weight") || name == "token_embd.weight" { continue }
+        if t.n_dims > 2 { fail Problem { message: "the tensor $name isn't supported yet" } }
+        if t.n_dims == 1 || name.ends_with(".bias") { list.push(plain(s, mut w, name, t)?) } else { list.push(matrix(s, mut w, name, t)?) }
+    }
+    // Models without an output matrix use their embeddings.
+    if !s.tensors.contains("output.weight") { list.push(matrix(s, mut w, "output.weight", e)?) }
+    if c.experts > 0 {
+        for layer in 0..c.layers {
+            ex.push(experts(s, mut w, layer, c.experts)?)
+            std.sys.Stdio.eprintln("packed the experts of layer ${layer + 1} of ${c.layers}")
+        }
+    }
+    let h = Header { config: move c, vocab: move v, matrices: move list, experts: move ex, embd_kind: e.elem_type, embd }
+    let text = std.json.encode(h)
+    if text.len() + 16 > HEAD_ROOM { fail Problem { message: "the header is too large" } }
+    let start: Vec<u8> = []
+    start.push_bytes(MAGIC)
+    start.push_u64_le(text.len())
+    start.push_bytes(std.bytes.of_str(text))
+    let _ = std.sys.Fs.write_at(w.fd, 0, start)?
+    move h
+}

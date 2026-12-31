@@ -1,0 +1,83 @@
+namespace llmlab.memory_tests
+
+fn expert(n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(n.to_u8())
+    move b
+}
+
+test "a hot expert outlives a long prompt" {
+    let c = llmlab.cache.Cache.new(100, 2, 100.0)
+    for _ in 0..20u64 {
+        c.tick(1)
+        for e in 0..2u64 { if !c.want(e, 1) { let _ = c.offer(e, expert(e)) } }
+    }
+    c.tick(1)
+    for e in 2..100u64 {
+        assert !c.want(e, 1)
+        let _ = c.offer(e, expert(e))
+    }
+    c.tick(1)
+    assert c.want(0, 1) && c.want(1, 1)
+    assert c.get(0)[0] == 0 && c.get(1)[0] == 1
+}
+
+test "an expert that is no longer used leaves" {
+    let c = llmlab.cache.Cache.new(10, 1, 4.0)
+    for _ in 0..8u64 { c.tick(1); if !c.want(3, 1) { let _ = c.offer(3, expert(3)) } }
+    let left: u64 = 0
+    while c.at[7] == std.u32.MAX { c.tick(1); let _ = c.want(7, 1); let _ = c.offer(7, expert(7)); left += 1 }
+    assert left > 1 && left < 40
+    assert c.get(7)[0] == 7 && c.at[3] == std.u32.MAX
+}
+
+test "the cache always holds what it says" (seed: u64, mut t: std.Tape) {
+    let c = llmlab.cache.Cache.new(30, 7, 5.0)
+    for _ in 0..500u64 {
+        c.tick(1)
+        let e = t.pick(30) * t.pick(30) / 30
+        if c.want(e, 1 + t.pick(3)) { assert c.get(e)[0] == e.to_u8() } else { let _ = c.offer(e, expert(e)) }
+        assert c.slots.len() <= 7
+    }
+}
+
+fn values(n: u64, mut t: std.Tape) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for _ in 0..n { v.push((t.pick(2001).to_f32() - 1000.0) / 300.0) }
+    v
+}
+
+test "attention over rounded keys is close to attention over exact ones" (seed: u64, mut t: std.Tape) {
+    for width in [1u64, 2] {
+        let shape = llmlab.kv.Shape { layers: 1, heads: 1, dim: 32, width }
+        let kv = llmlab.kv.Kv.new(shape, std.u64.MAX)
+        kv.grow(300)
+        let keys = values(300 * 32, mut t)
+        let vals = values(300 * 32, mut t)
+        for i in 0..300u64 {
+            let piece = kv.pieces[0][i / 256].bytes.slice_mut(0, shape.piece_bytes())
+            llmlab.kv.put(shape, mut piece, 0, i % 256, keys[i * 32..(i + 1) * 32], vals[i * 32..(i + 1) * 32])
+        }
+        let q = values(32, mut t)
+        let query = llmlab.kv.Query.new(q, 0.05)
+        let state: Vec<f32> = Vec.filled(34, 0.0)
+        state[0] = -std.f32.INFINITY
+        // The later piece first: the order doesn't matter.
+        for s in [1u64, 0] {
+            if llmlab.kv.seen(s, 299, 200) is .Some((from, to)) { llmlab.kv.look(shape, kv.pieces[0][s].bytes.view_of(), 0, from, to, query, mut state) }
+        }
+        let want: Vec<f64> = Vec.filled(32, 0.0)
+        let sum: f64 = 0.0
+        for i in 100..300u64 {
+            let score: f64 = 0.0
+            for j in 0..32u64 { score += q[j].to_f64() * keys[i * 32 + j].to_f64() * 0.05 }
+            let w = score.exp()
+            sum += w
+            for j in 0..32u64 { want[j] = want[j] + w * vals[i * 32 + j].to_f64() }
+        }
+        for j in 0..32u64 {
+            let off = (want[j] / sum - (state[2 + j] / state[1]).to_f64()).abs()
+            assert off < if width == 1 { 0.1 } else { 0.005 }
+        }
+    }
+}

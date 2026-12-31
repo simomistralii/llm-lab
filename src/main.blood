@@ -1,0 +1,196 @@
+/// The command line.
+namespace llmlab.main
+
+struct Usage { message: str }
+
+fn parse_ids(text: str) -> Vec<u32> fails { Usage } {
+    let out: Vec<u32> = []
+    for part in text.split(",") {
+        let id = std.num.parse_u64(part) catch { _ => fail Usage { message: "$part isn't a token number" } }
+        out.push(id.to_u32())
+    }
+    out
+}
+
+/// The value after `--name`, or `other`.
+fn option(args: [str], name: str, other: str) -> str {
+    for i in 0..args.len() { if args[i] == name && i + 1 < args.len() { return args[i + 1].clone() } }
+    other.clone()
+}
+
+fn has(args: [str], name: str) -> bool {
+    for a in args { if a == name { return true } }
+    false
+}
+
+fn number(args: [str], name: str, other: f64) -> f64 fails { Usage } {
+    let t = option(args, name, "")
+    if t.is_empty() { return other }
+    std.num.parse_f64(t) catch { _ => fail Usage { message: "$name needs a number, not $t" } }
+}
+
+const MB: f64 = 1048576.0
+
+fn limits(args: [str]) -> llmlab.model.Limits fails { Usage } {
+    llmlab.model.Limits {
+        experts: (number(args, "--ram", 4096.0)? * MB).to_u64(),
+        context: (number(args, "--context-ram", 2048.0)? * MB).to_u64(),
+        width: if option(args, "--context-bits", "8") == "16" { 2 } else { 1 },
+        half_life: number(args, "--half-life", 256.0)?,
+    }
+}
+
+fn spill(args: [str]) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = option(args, "--context-file", "")
+    if path.is_empty() { .None } else { .Some(std.sys.Fs.open(path, .ReadWriteCreateTrunc)?) }
+}
+
+/// The next token: the best one if `heat` is 0, else a random one, more likely the better it is, among those that
+/// have at least `least` times the chance of the best.
+fn choose(scores: [f32], heat: f32, least: f32, mut r: std.rand.Rng) -> u32 {
+    let best: u64 = 0
+    for i in 1..scores.len() { if scores[i] > scores[best] { best = i } }
+    if heat <= 0.0 { return best.to_u32() }
+    let floor = scores[best] + least.ln() * heat
+    let ids: Vec<u32> = []
+    let odds: Vec<f64> = []
+    let sum: f64 = 0.0
+    for i in 0..scores.len() {
+        if scores[i] < floor { continue }
+        let p = std.f32.exp((scores[i] - scores[best]) / heat).to_f64()
+        ids.push(i.to_u32())
+        odds.push(p)
+        sum += p
+    }
+    let x = r.unit() * sum
+    for i in 0..ids.len() {
+        x -= odds[i]
+        if x <= 0.0 { return ids[i] }
+    }
+    best.to_u32()
+}
+
+/// Bytes at the end of `b` that start a character without finishing it.
+fn unfinished(b: [u8]) -> u64 {
+    for n in 1..std.num.min(4, b.len() + 1) {
+        let c = b[b.len() - n]
+        if c < 128 { return 0 }
+        if c >= 192 { return if (c >= 240 && n < 4) || (c >= 224 && n < 3) || n < 2 { n } else { 0 } }
+    }
+    0
+}
+
+fn ms(ns: u64) -> u64 { ns / 1000000 }
+
+fn speed(n: u64, ns: u64) -> str { std.text.fmt_f64_fixed(n.to_f64() * 1000000000.0 / std.num.max(1, ns).to_f64(), 1) }
+
+fn generate(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
+    let began = std.perf.now_ns()
+    let m = llmlab.model.open(args[1])?
+    defer m.close()
+    let t = llmlab.tokenizer.open(m)?
+    let s = m.session(limits(args)?, spill(args)?)?
+    defer s.close()
+    let prompt = option(args, "-p", "")
+    let file = option(args, "-f", "")
+    if !file.is_empty() { prompt = std.text.from_utf8_lossy(std.sys.Fs.read(file)?) }
+    let ids = if has(args, "--raw") { t.encode(prompt, true, true) } else { t.ask(prompt) }
+    if ids.len() == 0 { fail Usage { message: "give a prompt with -p or -f" } }
+    let opened = std.perf.now_ns()
+    let batch = std.num.max(1, number(args, "--batch", 512.0)?.to_u64())
+    let scores: Vec<f32> = []
+    let at: u64 = 0
+    while at < ids.len() {
+        let end = std.num.min(ids.len(), at + batch)
+        scores = m.run(mut s, ids[at..end], false)?
+        at = end
+    }
+    let read = std.perf.now_ns()
+    let (hits, misses) = (s.cache.hits, s.cache.misses)
+    let count = number(args, "-n", 256.0)?.to_u64()
+    let heat = number(args, "--temp", 0.0)?.to_f32()
+    let r = std.rand.seeded(number(args, "--seed", 1.0)?.to_u64())
+    let held = std.bytes.Bytes.new()
+    let made: u64 = 0
+    while made < count {
+        let id = choose(scores, heat, 0.05, mut r)
+        if t.ends_reply(id) { break }
+        made += 1
+        held.push_bytes(t.text(id))
+        let ready = held.len() - unfinished(held.view_of())
+        std.sys.Stdio.write_out(held.view_of()[0..ready])?
+        held.consume(ready)
+        if made < count { scores = m.run(mut s, [id], false)? }
+    }
+    std.sys.Stdio.write_out("\n")?
+    let done = std.perf.now_ns()
+    std.sys.Stdio.eprintln("opened in ${ms(opened - began)} ms, first token after ${ms(read - began)} ms")
+    std.sys.Stdio.eprintln("prompt: ${ids.len()} tokens, ${speed(ids.len(), read - opened)} per second")
+    if made > 1 { std.sys.Stdio.eprintln("reply: $made tokens, ${speed(made - 1, done - read)} per second") }
+    let (h, w) = (s.cache.hits - hits, s.cache.misses - misses)
+    if h + w > 0 { std.sys.Stdio.eprintln("experts while replying: ${h * 100 / (h + w)}% were in memory, ${s.cache.read / 1048576} MB read in all, ${ms(s.times.waiting)} ms waited for the disk") }
+}
+
+fn run(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
+    if args.len() < 2 { fail Usage { message: "usage: llm-lab pack|run|logits|tokens ... (see README.md)" } }
+    match args[0] {
+        "pack" => {
+            if args.len() < 3 { fail Usage { message: "usage: llm-lab pack model.gguf model.llm" } }
+            let _ = llmlab.pack.convert(args[1], args[2])?
+        }
+        "run" => { generate(args)? }
+        "logits" => {
+            let ids = parse_ids(option(args, "--tokens", ""))?
+            let m = llmlab.model.open(args[1])?
+            defer m.close()
+            let s = m.session(limits(args)?, spill(args)?)?
+            defer s.close()
+            let batch = number(args, "--batch", 512.0)?.to_u64()
+            let out = std.bytes.Bytes.new()
+            let at: u64 = 0
+            while at < ids.len() {
+                let end = std.num.min(ids.len(), at + batch)
+                for x in m.run(mut s, ids[at..end], true)? { out.push_u32_le(x.to_bits()) }
+                at = end
+            }
+            std.sys.Stdio.write_out(out.view_of())?
+            std.sys.Stdio.eprintln("experts: ${s.cache.hits} hits, ${s.cache.misses} misses; context pieces on disk: ${s.kv.away}")
+        }
+        "tokens" => {
+            // One line of token numbers for each text, which end with a zero byte.
+            let m = llmlab.model.open(args[1])?
+            defer m.close()
+            let t = llmlab.tokenizer.open(m)?
+            let input = std.sys.Stdio.read_all_bytes(1073741824)?
+            let text = std.text.from_utf8_lossy(input.view_of())
+            let out = std.bytes.Bytes.new()
+            for part in text.split("\0") {
+                for id in t.encode(part, false, false) {
+                    out.push_u64(id.to_u64())
+                    out.push_byte(' ')
+                }
+                out.push_byte('\n')
+            }
+            std.sys.Stdio.write_out(out.view_of())?
+        }
+        _ => fail Usage { message: "there is no command ${args[0]}" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { run(std.os.args())?; 0 } catch {
+            Usage { message } => report(message),
+            llmlab.pack.Problem { message } => report(message),
+            llmlab.repack.Unsupported { kind } => report("the weight format $kind isn't supported yet"),
+            std.sys.IoError { .. } => report("a file can't be read or written"),
+        }
+    }
+}
+
+fn report(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("llm-lab: $message")
+    1
+}

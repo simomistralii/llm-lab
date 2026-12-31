@@ -1,0 +1,6 @@
+Package {
+    name: "llmlab"
+    version: "0.1.0"
+    entry: "llmlab.main.main"
+    deps: [Dep { name: "gguf", source: .Blood }]
+}

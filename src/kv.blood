@@ -1,0 +1,201 @@
+/// What attention remembers of earlier tokens, in pieces of 256 tokens for each layer.
+///
+/// Keys and values are rounded to 8 bits (or 16), with a scale for each head and token. When the pieces need
+/// more memory than allowed, the oldest full ones move to a file and are read back whenever a token looks at them,
+/// so a long context costs time instead of memory and gives the same numbers.
+namespace llmlab.kv
+
+pub const SEG: u64 = 256
+
+@derive(Copy) pub struct Shape {
+    layers: u64,
+    heads: u64,
+    dim: u64,
+    /// Bytes per number: 1 or 2.
+    width: u64,
+}
+
+@derive(Copy) pub enum Place { Memory, File { at: u64 } }
+
+pub struct Piece { bytes: std.bytes.Bytes, place: Place }
+
+pub struct Kv {
+    shape: Shape,
+    /// Pieces of layer 0, then of layer 1 and so on; `pieces[l][s]`.
+    pieces: Vec<Vec<Piece>>,
+    /// Tokens held.
+    len: u64,
+    /// Pieces of each layer that are in the file. They are always the first ones.
+    away: u64,
+    /// Bytes of the file that are used.
+    file_len: u64,
+    /// The most bytes of pieces to keep in memory.
+    limit: u64,
+}
+
+/// Bytes of one head in a piece: 256 scales of keys, 256 of values, the keys, the values.
+pub fn Shape.head_bytes(s: Shape) -> u64 { SEG * (8 + 2 * s.dim * s.width) }
+pub fn Shape.piece_bytes(s: Shape) -> u64 { s.heads * s.head_bytes() }
+
+pub fn Kv.new(move shape: Shape, limit: u64) -> Kv {
+    let pieces: Vec<Vec<Piece>> = []
+    for _ in 0..shape.layers { pieces.push([]) }
+    Kv { pieces: move pieces, len: 0, away: 0, file_len: 0, limit, shape: move shape }
+}
+
+/// Makes room for `n` more tokens in every layer.
+pub fn Kv.grow(mut kv: Kv, n: u64) {
+    let want = (kv.len + n + SEG - 1) / SEG
+    let size = kv.shape.piece_bytes()
+    for l in 0..kv.pieces.len() {
+        while kv.pieces[l].len() < want { kv.pieces[l].push(Piece { bytes: std.bytes.Bytes.zeroed(size), place: .Memory }) }
+    }
+}
+
+pub fn Kv.memory(kv: Kv) -> u64 {
+    if kv.pieces.len() == 0 { return 0 }
+    (kv.pieces[0].len() - kv.away) * kv.pieces.len() * kv.shape.piece_bytes()
+}
+
+/// Moves the oldest full pieces to `fd` until the rest fits the limit. The newest piece always stays.
+pub fn Kv.spill(mut kv: Kv, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = kv.len / SEG
+    while kv.memory() > kv.limit && kv.away < full && kv.away + 1 < kv.pieces[0].len() {
+        for l in 0..kv.pieces.len() {
+            let _ = std.sys.Fs.write_at(fd, kv.file_len, kv.pieces[l][kv.away].bytes.view_of())?
+            kv.pieces[l][kv.away] = Piece { bytes: std.bytes.Bytes.new(), place: .File { at: kv.file_len } }
+            kv.file_len += kv.shape.piece_bytes()
+        }
+        kv.away += 1
+    }
+}
+
+@inline(always)
+fn put_f32(mut b: [u8], at: u64, x: f32) {
+    let v = x.to_bits()
+    b[at] = v.to_u8()
+    b[at + 1] = (v >> 8).to_u8()
+    b[at + 2] = (v >> 16).to_u8()
+    b[at + 3] = (v >> 24).to_u8()
+}
+
+/// Rounds `x` into `b` at `at` and returns the scale.
+fn round(x: [f32], width: u64, mut b: [u8], at: u64) -> f32 {
+    let most: f32 = 0.0
+    for v in x { most = most.max(v.abs()) }
+    if most == 0.0 { for i in 0..x.len() * width { b[at + i] = 0 }; return 0.0 }
+    let top: f32 = if width == 1 { 127.0 } else { 32767.0 }
+    let by = top / most
+    for i in 0..x.len() {
+        let q = (x[i] * by).round_ties_even().to_i32()
+        if width == 1 { b[at + i] = q.to_u8() } else { b[at + i * 2] = q.to_u8(); b[at + i * 2 + 1] = (q >> 8).to_u8() }
+    }
+    most / top
+}
+
+/// Stores the key and value of head `h` for token `pos`.
+pub fn put(shape: Shape, mut piece: [u8], h: u64, cell: u64, key: [f32], value: [f32]) {
+    let base = h * shape.head_bytes()
+    let row = shape.dim * shape.width
+    let keys = base + SEG * 8
+    let ks = round(key, shape.width, mut piece, keys + cell * row)
+    let vs = round(value, shape.width, mut piece, keys + (SEG + cell) * row)
+    put_f32(mut piece, base + cell * 4, ks)
+    put_f32(mut piece, base + (SEG + cell) * 4, vs)
+}
+
+/// A head's query and what it has found so far: the largest score, the sum of `e^(score - largest)`, and the
+/// values weighted alike. Pieces can come in any order.
+pub struct Query { q: Vec<i16>, by: f32 }
+
+/// Rounds a query to 12 bits, which leaves room for 128 products of 16 bits in a 32-bit sum.
+pub fn Query.new(q: [f32], scale: f32) -> Query {
+    let most: f32 = 0.0
+    for v in q { most = most.max(v.abs()) }
+    let out: Vec<i16> = Vec.with_capacity(q.len())
+    let by: f32 = if most > 0.0 { 2047.0 / most } else { 0.0 }
+    for v in q { out.push((v * by).round_ties_even().to_i16()) }
+    Query { q: move out, by: most / 2047.0 * scale }
+}
+
+/// Scores further below the largest than this add nothing that an `f32` sum would keep: `e^-18` is 1.5e-8.
+const FAR: f32 = 18.0
+
+@inline(always) @overflow(wrap)
+fn key_dot(k: [u8], q: [i16], width: u64) -> i32 {
+    let t = std.simd.i32x8.splat(0)
+    for i in 0..q.len() / 16 {
+        let a = if width == 1 { std.simd.i16x16.widen_i8(std.simd.i8x16.load(k, i * 16)) } else { std.simd.i16x16.load(k, i * 32) }
+        t = t + std.simd.i16x16.madd(a, std.simd.i16x16.load_slice(q, i * 16))
+    }
+    t.reduce_add()
+}
+
+@inline(always)
+fn add_value(mut out: [f32], v: [u8], by: f32, width: u64) {
+    let k = std.simd.f32x8.splat(by)
+    for i in 0..out.len() / 8 {
+        let x = if width == 1 {
+            let b = v[i * 8..i * 8 + 8]
+            std.simd.f32x8.from_array([b[0].to_i8().to_f32(), b[1].to_i8().to_f32(), b[2].to_i8().to_f32(), b[3].to_i8().to_f32(),
+                b[4].to_i8().to_f32(), b[5].to_i8().to_f32(), b[6].to_i8().to_f32(), b[7].to_i8().to_f32()])
+        } else {
+            std.simd.i32x8.widen_i16(std.simd.i16x8.load(v, i * 16)).to_f32()
+        }
+        std.simd.f32x8.fma(x, k, std.simd.f32x8.load_slice(out, i * 8)).store_slice(mut out, i * 8)
+    }
+}
+
+/// Lets a query look at tokens `from..to` of a piece. `state` is the largest score, the sum, then the values.
+@inline(never)
+pub fn look(shape: Shape, piece: [u8], h: u64, from: u64, to: u64, q: Query, mut state: [f32]) {
+    if shape.width == 1 { look_as(shape, 1, piece, h, from, to, q, mut state) } else { look_as(shape, 2, piece, h, from, to, q, mut state) }
+}
+
+@inline(always)
+fn look_as(shape: Shape, width: u64, piece: [u8], h: u64, from: u64, to: u64, q: Query, mut state: [f32]) {
+    let size = shape.head_bytes()
+    let b = piece[h * size..(h + 1) * size]
+    let row = shape.dim * width
+    let keys = b[SEG * 8..SEG * 8 + SEG * row]
+    let values = b[SEG * 8 + SEG * row..size]
+    let scores: [f32; 256] = [0.0; 256]
+    let most = state[0]
+    for c in from..to {
+        let s = key_dot(keys[c * row..(c + 1) * row], q.q, width).to_f32()
+        scores[c] = s
+    }
+    // Whole vectors from here on: tokens outside `from..to` get a score that counts as nothing.
+    let by = std.simd.f32x8.splat(q.by)
+    for g in from / 8..(to + 7) / 8 { (std.simd.f32x8.load_slice(scores, g * 8) * std.simd.f32x8.load(b, g * 32) * by).store_slice(mut scores, g * 8) }
+    for c in from..to { most = most.max(scores[c]) }
+    if most > state[0] {
+        let shrink = std.f32.exp(state[0] - most)
+        for i in 1..state.len() { state[i] = state[i] * shrink }
+        state[0] = most
+    }
+    let floor = most - FAR
+    let sum: f32 = 0.0
+    let w: [f32; 8] = [0.0; 8]
+    let end = state.len()
+    for g in from / 8..(to + 7) / 8 {
+        let s = std.simd.f32x8.load_slice(scores, g * 8)
+        if s.reduce_max() < floor { continue }
+        llmlab.math.exp8(s - std.simd.f32x8.splat(most)).store_slice(mut w, 0)
+        for i in 0..8u64 {
+            let c = g * 8 + i
+            if c < from || c >= to || scores[c] < floor { continue }
+            sum += w[i]
+            add_value(mut state[2..end], values[c * row..(c + 1) * row], w[i] * std.simd.f32x8.load(b, SEG * 4 + g * 32).lane(i), width)
+        }
+    }
+    state[1] = state[1] + sum
+}
+
+/// The first and last token of piece `s` that a token at `pos` sees with `window` (0: no window), or `None`.
+pub fn seen(s: u64, pos: u64, window: u64) -> Option<(u64, u64)> {
+    let first = if window > 0 && pos + 1 > window { pos + 1 - window } else { 0 }
+    let from = std.num.max(first, s * SEG)
+    let to = std.num.min(pos + 1, (s + 1) * SEG)
+    if from >= to { .None } else { .Some((from - s * SEG, to - s * SEG)) }
+}

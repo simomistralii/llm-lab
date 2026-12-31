@@ -1,0 +1,32 @@
+namespace llmlab.speed
+
+fn row(f: llmlab.kern.Fmt, count: u64, mut b: std.perf.Bencher) -> u64 {
+    let cols: u64 = 2048
+    let w: Vec<u8> = Vec.filled(f.group_bytes(cols), 58)
+    let x: Vec<f32> = Vec.filled(cols * count, 0.5)
+    let a = llmlab.kern.Act.new()
+    a.set(x, cols, [], f)
+    let y: Vec<f32> = Vec.filled(8 * count, 0.0)
+    let n: u64 = 0
+    while b.step() { llmlab.kern.group(f, w, a, mut y); n += y[0].black_box().to_bits().to_u64() & 1 }
+    n
+}
+
+pub fn bench_nib_1(mut b: std.perf.Bencher) -> u64 { row(.Nib, 1, mut b) }
+pub fn bench_nib_4(mut b: std.perf.Bencher) -> u64 { row(.Nib, 4, mut b) }
+pub fn bench_knib_1(mut b: std.perf.Bencher) -> u64 { row(.Knib, 1, mut b) }
+pub fn bench_knib_4(mut b: std.perf.Bencher) -> u64 { row(.Knib, 4, mut b) }
+pub fn bench_mx_1(mut b: std.perf.Bencher) -> u64 { row(.Mx, 1, mut b) }
+pub fn bench_mx_4(mut b: std.perf.Bencher) -> u64 { row(.Mx, 4, mut b) }
+pub fn bench_byte_1(mut b: std.perf.Bencher) -> u64 { row(.Byte, 1, mut b) }
+pub fn bench_byte_4(mut b: std.perf.Bencher) -> u64 { row(.Byte, 4, mut b) }
+pub fn bench_half_1(mut b: std.perf.Bencher) -> u64 { row(.Half, 1, mut b) }
+pub fn bench_full_1(mut b: std.perf.Bencher) -> u64 { row(.Full, 1, mut b) }
+pub fn bench_full_4(mut b: std.perf.Bencher) -> u64 { row(.Full, 4, mut b) }
+pub fn bench_round(mut b: std.perf.Bencher) -> u64 {
+    let x: Vec<f32> = Vec.filled(2048, 0.5)
+    let a = llmlab.kern.Act.new()
+    let n: u64 = 0
+    while b.step() { a.set(x, 2048, [], .Nib); n += 1 }
+    n
+}

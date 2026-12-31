@@ -1,0 +1,507 @@
+/// The forward pass: tokens in, scores of the next token out.
+///
+/// Everything but the experts is read once, when the model is opened. Experts are read when a token needs them and stay in
+/// `llmlab.cache` while there is room.
+namespace llmlab.model
+
+/// A matrix in memory.
+pub struct Weights { fmt: llmlab.kern.Fmt, rows: u64, cols: u64, bytes: std.bytes.Bytes }
+
+pub struct Layer {
+    attn_norm: Vec<f32>, ffn_norm: Vec<f32>,
+    q: Weights, k: Weights, v: Weights, o: Weights,
+    q_bias: Vec<f32>, k_bias: Vec<f32>, v_bias: Vec<f32>, o_bias: Vec<f32>,
+    q_norm: Vec<f32>, k_norm: Vec<f32>,
+    sinks: Vec<f32>,
+    /// A dense network, or the router of a mixture of experts and the biases of those.
+    gate: Weights, up: Weights, down: Weights,
+    router: Weights, router_bias: Vec<f32>,
+    gate_bias: Vec<f32>, up_bias: Vec<f32>, down_bias: Vec<f32>,
+}
+
+pub struct Model {
+    fd: std.os.Fd,
+    head: llmlab.pack.Header,
+    layers: Vec<Layer>,
+    norm: Vec<f32>,
+    output: Weights,
+    /// How fast each pair of a head turns.
+    turns: Vec<f64>,
+    /// Bytes of weights in memory, without experts.
+    resident: u64,
+}
+
+struct Loader { fd: std.os.Fd, head: llmlab.pack.Header, resident: u64 }
+
+fn none() -> Weights { Weights { fmt: .Full, rows: 0, cols: 0, bytes: std.bytes.Bytes.new() } }
+
+/// Bytes that one thread reads of a large matrix.
+const PART: u64 = 8388608
+
+/// Reads a large piece with several threads, because a fast SSD needs more than one request at a time.
+fn load_bytes(fd: std.os.Fd, p: llmlab.pack.Piece) -> std.bytes.Bytes
+needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem } {
+    if p.len <= PART { return llmlab.pack.read(fd, p.at, p.len)? }
+    let whole = std.bytes.Bytes.zeroed(p.len)
+    let bad = std.sync.Atomic.new(false)
+    std.tasks.par_for_chunks_mut(mut whole.slice_mut(0, p.len), PART) { i, mut c =>
+        try {
+            let b = llmlab.pack.read(fd, p.at + i * PART, c.len())?
+            let _ = c.copy_from(b.view_of())
+        } catch { _ => bad.store(true, .Relaxed) }
+    }
+    if bad.load(.Relaxed) { fail llmlab.pack.Problem { message: "the model can't be read" } }
+    move whole
+}
+
+fn Loader.weights(mut l: Loader, name: str) -> Weights
+needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem } {
+    let i = l.head.find(name) ?? fail llmlab.pack.Problem { message: "the model has no $name" }
+    let m = l.head.matrices[i]
+    let fmt = llmlab.kern.Fmt.from_code(m.fmt) ?? fail llmlab.pack.Problem { message: "$name has an unknown format" }
+    if m.piece.len != fmt.bytes(m.rows, m.cols) { fail llmlab.pack.Problem { message: "$name has the wrong size" } }
+    let w = Weights { fmt, rows: m.rows, cols: m.cols, bytes: load_bytes(l.fd, m.piece)? }
+    l.resident += w.bytes.len()
+    move w
+}
+
+/// A norm or bias, or nothing if the model has none of that name.
+fn Loader.plain(mut l: Loader, name: str) -> Vec<f32>
+needs { std.sys.Fs } fails { std.sys.IoError, llmlab.pack.Problem } {
+    let .Some(i) = l.head.find(name) else { return [] }
+    let m = l.head.matrices[i]
+    let b = llmlab.pack.read(l.fd, m.piece.at, m.piece.len)?
+    let out: Vec<f32> = Vec.with_capacity(b.len() / 4)
+    let r = std.bytes.Reader.new(b.view_of())
+    for _ in 0..b.len() / 4 { out.push(std.f32.from_bits(r.u32_le() ?? 0)) }
+    l.resident += b.len()
+    move out
+}
+
+pub fn open(path: str) -> Model needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem } {
+    let l = Loader { fd: std.sys.Fs.open(path, .Read)?, head: llmlab.pack.Header.empty(), resident: 0 }
+    errdefer l.close()
+    l.head = llmlab.pack.open_header(l.fd)?
+    let c = l.head.config.clone()
+    let moe = c.experts > 0
+    let layers: Vec<Layer> = []
+    for i in 0..c.layers {
+        layers.push(Layer {
+            attn_norm: l.plain("blk.$i.attn_norm.weight")?,
+            ffn_norm: l.plain(if c.arch == "gpt-oss" { "blk.$i.post_attention_norm.weight" } else { "blk.$i.ffn_norm.weight" })?,
+            q: l.weights("blk.$i.attn_q.weight")?, k: l.weights("blk.$i.attn_k.weight")?,
+            v: l.weights("blk.$i.attn_v.weight")?, o: l.weights("blk.$i.attn_output.weight")?,
+            q_bias: l.plain("blk.$i.attn_q.bias")?, k_bias: l.plain("blk.$i.attn_k.bias")?,
+            v_bias: l.plain("blk.$i.attn_v.bias")?, o_bias: l.plain("blk.$i.attn_output.bias")?,
+            q_norm: l.plain("blk.$i.attn_q_norm.weight")?, k_norm: l.plain("blk.$i.attn_k_norm.weight")?,
+            sinks: l.plain("blk.$i.attn_sinks.weight")?,
+            gate: if moe { none() } else { l.weights("blk.$i.ffn_gate.weight")? },
+            up: if moe { none() } else { l.weights("blk.$i.ffn_up.weight")? },
+            down: if moe { none() } else { l.weights("blk.$i.ffn_down.weight")? },
+            router: if moe { l.weights("blk.$i.ffn_gate_inp.weight")? } else { none() },
+            router_bias: l.plain("blk.$i.ffn_gate_inp.bias")?,
+            gate_bias: l.plain("blk.$i.ffn_gate_exps.bias")?, up_bias: l.plain("blk.$i.ffn_up_exps.bias")?,
+            down_bias: l.plain("blk.$i.ffn_down_exps.bias")?,
+        })
+    }
+    let norm = l.plain("output_norm.weight")?
+    let output = l.weights("output.weight")?
+    let turns = turns_of(c)
+    let Loader { fd, head, resident } = move l
+    Model { fd: move fd, head: move head, layers: move layers, norm: move norm, output: move output, turns: move turns, resident }
+}
+
+fn Loader.close(move l: Loader) needs { std.sys.Fs } { let Loader { fd, .. } = move l; std.sys.Fs.close_quiet(move fd) }
+pub fn Model.close(move m: Model) needs { std.sys.Fs } { let Model { fd, .. } = move m; std.sys.Fs.close_quiet(move fd) }
+
+/// Radians per position for each pair of numbers in a head, with YaRN as ggml computes it.
+fn turns_of(c: llmlab.pack.Config) -> Vec<f64> {
+    let d = c.head_dim.to_f64()
+    let out: Vec<f64> = []
+    let low = 0.0
+    let high = 0.0
+    if c.yarn > 0.0 {
+        low = (yarn_corner(c, 32.0).floor()).max(0.0)
+        high = (yarn_corner(c, 1.0).ceil()).min(d - 1.0)
+    }
+    for i in 0..c.head_dim / 2 {
+        let t = std.f64.pow(c.rope_base, -2.0 * i.to_f64() / d)
+        if c.yarn > 0.0 {
+            let y = (i.to_f64() - low) / (high - low).max(0.001)
+            let keep = 1.0 - y.max(0.0).min(1.0)
+            t = t / c.yarn * (1.0 - keep) + t * keep
+        }
+        out.push(t / c.rope_linear)
+    }
+    out
+}
+
+fn yarn_corner(c: llmlab.pack.Config, beta: f64) -> f64 {
+    c.head_dim.to_f64() * (c.rope_orig.to_f64() / (beta * 6.283185307179586)).ln() / (2.0 * c.rope_base.ln())
+}
+
+/// How a session uses memory.
+@derive(Copy) pub struct Limits {
+    /// Bytes for experts, buffers for reading included.
+    experts: u64,
+    /// Bytes of context before old tokens move to the disk.
+    context: u64,
+    /// Bytes per number of the context: 1 or 2.
+    width: u64,
+    half_life: f64,
+}
+
+/// Where the time went, in nanoseconds.
+@derive(Copy) pub struct Times { attention: u64, network: u64, waiting: u64, output: u64 }
+
+/// Scratch memory of the matrix products.
+pub struct Work { act: llmlab.kern.Act, tmp: Vec<f32> }
+
+pub struct Session {
+    kv: llmlab.kv.Kv,
+    cache: llmlab.cache.Cache,
+    /// Buffers for experts on their way from the disk: half of them are read into while the others are used.
+    spare: Vec<std.bytes.Bytes>,
+    per_round: u64,
+    /// Where old parts of the context go.
+    spill: Option<std.os.Fd>,
+    times: Times,
+    work: Work,
+    /// Which experts each token used in each layer, if somebody wants to know.
+    tracing: bool,
+    trace: Vec<u32>,
+}
+
+/// Experts to read at once.
+const ROUND: u64 = 8
+
+pub fn Model.session(m: Model, l: Limits, move spill: Option<std.os.Fd>) -> Session needs { std.sys.Fs } fails { llmlab.pack.Problem } {
+    let c = m.head.config
+    let kv = llmlab.kv.Kv.new(llmlab.kv.Shape { layers: c.layers, heads: c.kv_heads, dim: c.head_dim, width: l.width }, l.context)
+    let slots: u64 = 0
+    let round = ROUND
+    if c.experts > 0 {
+        let size = m.head.experts[0].stride
+        let all = l.experts / size
+        if all < 2 {
+            if move spill is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+            fail llmlab.pack.Problem { message: "the memory for experts is too small: this model needs at least ${size * 2 / 1048576 + 1} MB" }
+        }
+        round = std.num.max(1, std.num.min(ROUND, all / 4))
+        slots = std.num.min(all - round * 2, c.layers * c.experts)
+    }
+    Session {
+        kv: move kv, cache: llmlab.cache.Cache.new(c.layers * c.experts, slots, l.half_life), spare: [], per_round: round, spill: move spill,
+        times: Times { attention: 0, network: 0, waiting: 0, output: 0 }, work: Work { act: llmlab.kern.Act.new(), tmp: [] }, tracing: false, trace: [],
+    }
+}
+
+pub fn Session.close(move s: Session) needs { std.sys.Fs } {
+    let Session { spill, .. } = move s
+    if move spill is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+fn times(w: Weights, x: [f32], mut s: Session) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = []
+    s.work.act.set(x, w.cols, [], w.fmt)
+    llmlab.kern.matmul(w.fmt, w.bytes.view_of(), w.rows, s.work.act, mut out, mut s.work.tmp)
+    out
+}
+
+fn add_bias(mut x: Vec<f32>, bias: [f32]) {
+    if bias.len() == 0 { return }
+    for r in 0..x.len() / bias.len() { for i in 0..bias.len() { x[r * bias.len() + i] = x[r * bias.len() + i] + bias[i] } }
+}
+
+fn norms(x: [f32], w: [f32], eps: f32) -> Vec<f32> {
+    let n = w.len()
+    let out: Vec<f32> = Vec.filled(x.len(), 0.0)
+    for r in 0..x.len() / n { llmlab.math.norm(x[r * n..(r + 1) * n], w, eps, mut out.items.slice_mut(r * n, (r + 1) * n)) }
+    out
+}
+
+/// Runs `tokens` after what the session already holds. The result has the scores of the last token, or of every token if `all`.
+pub fn Model.run(m: Model, mut s: Session, tokens: [u32], all: bool) -> Vec<f32>
+needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
+    let c = m.head.config
+    let n = tokens.len()
+    let e = c.embd
+    let eps = c.rms_eps.to_f32()
+    let h: Vec<f32> = Vec.filled(n * e, 0.0)
+    let row = llmlab.repack.row_bytes(m.head.embd_kind, e)?
+    for i in 0..n {
+        if tokens[i].to_u64() >= c.vocab { fail llmlab.pack.Problem { message: "there is no token ${tokens[i]}" } }
+        let b = llmlab.pack.read(m.fd, m.head.embd.at + tokens[i].to_u64() * row, row)?
+        llmlab.repack.to_f32(m.head.embd_kind, b.view_of(), mut h.items.slice_mut(i * e, (i + 1) * e))?
+    }
+    let first = s.kv.len
+    s.kv.grow(n)
+    s.cache.tick(n)
+    let half = c.head_dim / 2
+    let cs: Vec<f32> = Vec.filled(n * c.head_dim, 0.0)
+    for i in 0..n {
+        for j in 0..half {
+            let a = (first + i).to_f64() * m.turns[j]
+            cs[i * c.head_dim + j] = (a.cos() * c.yarn_size).to_f32()
+            cs[i * c.head_dim + half + j] = (a.sin() * c.yarn_size).to_f32()
+        }
+    }
+    for l in 0..c.layers {
+        let layer = m.layers[l]
+        let t0 = std.perf.now_ns()
+        let x = norms(h, layer.attn_norm, eps)
+        let a = m.attention(mut s, l, x, cs, first, n)?
+        llmlab.math.add_scaled(mut h.view_of_mut(), a, 1.0)
+        let t1 = std.perf.now_ns()
+        s.times.attention += t1 - t0
+        let y = norms(h, layer.ffn_norm, eps)
+        let f = if c.experts > 0 { m.mixture(mut s, l, y, n)? } else { dense(layer, mut s, y) }
+        llmlab.math.add_scaled(mut h.view_of_mut(), f, 1.0)
+        s.times.network += std.perf.now_ns() - t1
+    }
+    s.kv.len += n
+    if s.spill is .Some(fd) { s.kv.spill(fd)? }
+    let t = std.perf.now_ns()
+    let x = norms(if all { h.view_of() } else { h.view_of()[(n - 1) * e..n * e] }, m.norm, eps)
+    let out = times(m.output, x, mut s)
+    s.times.output += std.perf.now_ns() - t
+    out
+}
+
+fn dense(layer: Layer, mut s: Session, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let g = times(layer.gate, x, mut s)
+    let u = times(layer.up, x, mut s)
+    llmlab.math.swiglu(mut g.view_of_mut(), u)
+    times(layer.down, g, mut s)
+}
+
+/// Turns the pairs of a head by its position. Llama's files have the two numbers of a pair side by side, others half a head apart.
+fn turn(mut x: [f32], cs: [f32], side_by_side: bool) {
+    let half = x.len() / 2
+    for j in 0..half {
+        let (p, q) = if side_by_side { (j * 2, j * 2 + 1) } else { (j, j + half) }
+        let (a, b) = (x[p], x[q])
+        x[p] = a * cs[j] - b * cs[half + j]
+        x[q] = a * cs[half + j] + b * cs[j]
+    }
+}
+
+fn Model.attention(m: Model, mut s: Session, l: u64, x: [f32], cs: [f32], first: u64, n: u64) -> Vec<f32>
+needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem } {
+    let c = m.head.config
+    let layer = m.layers[l]
+    let d = c.head_dim
+    let eps = c.rms_eps.to_f32()
+    let q = times(layer.q, x, mut s)
+    let k = times(layer.k, x, mut s)
+    let v = times(layer.v, x, mut s)
+    add_bias(mut q, layer.q_bias)
+    add_bias(mut k, layer.k_bias)
+    add_bias(mut v, layer.v_bias)
+    if layer.q_norm.len() > 0 { q = norms(q, layer.q_norm, eps) }
+    if layer.k_norm.len() > 0 { k = norms(k, layer.k_norm, eps) }
+    let pairs = c.arch == "llama"
+    let queries: Vec<llmlab.kv.Query> = Vec.with_capacity(n * c.heads)
+    let scale = 1.0 / d.to_f32().sqrt()
+    for t in 0..n {
+        let turned = cs[t * d..(t + 1) * d]
+        for i in 0..c.heads {
+            let at = (t * c.heads + i) * d
+            turn(mut q.items.slice_mut(at, at + d), turned, pairs)
+            queries.push(llmlab.kv.Query.new(q[at..at + d], scale))
+        }
+        let pos = first + t
+        for i in 0..c.kv_heads {
+            let at = (t * c.kv_heads + i) * d
+            turn(mut k.items.slice_mut(at, at + d), turned, pairs)
+            let piece = s.kv.pieces[l][pos / llmlab.kv.SEG].bytes.slice_mut(0, s.kv.shape.piece_bytes())
+            llmlab.kv.put(s.kv.shape, mut piece, i, pos % llmlab.kv.SEG, k[at..at + d], v[at..at + d])
+        }
+    }
+    let window = if c.window > 0 && l % c.window_every < c.window_every - 1 { c.window } else { 0 }
+    let size = d + 2
+    let state: Vec<f32> = Vec.filled(n * c.heads * size, 0.0)
+    for i in 0..n * c.heads {
+        state[i * size] = -std.f32.INFINITY
+        if layer.sinks.len() > 0 { state[i * size] = layer.sinks[i % c.heads]; state[i * size + 1] = 1.0 }
+    }
+    let share = c.heads / c.kv_heads
+    let ends = (first + n + llmlab.kv.SEG - 1) / llmlab.kv.SEG
+    let jobs = n * c.heads
+    let step = (jobs + std.tasks.Tasks.width() * 4 - 1) / (std.tasks.Tasks.width() * 4)
+    let shape = s.kv.shape
+    let pieces = s.kv.pieces[l]
+    for g in 0..s.kv.away {
+        if llmlab.kv.seen(g, first, window) is .None { continue }
+        let .File { at } = pieces[g].place else { continue }
+        let .Some(fd) = s.spill else { fail llmlab.pack.Problem { message: "the context was moved to a file that is gone" } }
+        let b = llmlab.pack.read(fd, at, shape.piece_bytes())?
+        let bytes = b.view_of()
+        std.tasks.par_for_chunks_mut(mut state, step * size) { i, mut o =>
+            for j in 0..o.len() / size {
+                let job = i * step + j
+                if llmlab.kv.seen(g, first + job / c.heads, window) is .Some((from, to)) {
+                    llmlab.kv.look(shape, bytes, job % c.heads / share, from, to, queries[job], mut o[j * size..(j + 1) * size])
+                }
+            }
+        }
+    }
+    let near = s.kv.away
+    std.tasks.par_for_chunks_mut(mut state, step * size) { i, mut o =>
+        for j in 0..o.len() / size {
+            let job = i * step + j
+            for g in near..ends {
+                if llmlab.kv.seen(g, first + job / c.heads, window) is .Some((from, to)) {
+                    llmlab.kv.look(shape, pieces[g].bytes.view_of(), job % c.heads / share, from, to, queries[job], mut o[j * size..(j + 1) * size])
+                }
+            }
+        }
+    }
+    let out: Vec<f32> = Vec.with_capacity(jobs * d)
+    for i in 0..jobs {
+        let by = 1.0 / state[i * size + 1]
+        for j in 0..d { out.push(state[i * size + 2 + j] * by) }
+    }
+    let r = times(layer.o, out, mut s)
+    add_bias(mut r, layer.o_bias)
+    r
+}
+
+/// One use of an expert: a token, its place among the token's experts, and its weight.
+@derive(Copy) struct Use { token: u32, rank: u32, by: f32 }
+
+/// An expert on its way from the disk.
+struct Load { expert: u64, bytes: std.bytes.Bytes }
+
+/// Reads several experts at once, and says whether that worked.
+fn fetch(fd: std.os.Fd, ex: llmlab.pack.Experts, mut loads: Vec<Load>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let bad = std.sync.Atomic.new(false)
+    std.tasks.par_for_chunks_mut(mut loads, 1) { _, mut o =>
+        let e = o[0].expert
+        llmlab.pack.read_to(fd, ex.at + e * ex.stride, ex.bytes, mut o[0].bytes) catch { _ => bad.store(true, .Relaxed) }
+    }
+    !bad.load(.Relaxed)
+}
+
+fn Model.mixture(m: Model, mut s: Session, l: u64, x: [f32], n: u64) -> Vec<f32>
+needs { std.sys.Fs, std.tasks.Tasks } fails { llmlab.pack.Problem } {
+    let c = m.head.config
+    let layer = m.layers[l]
+    let ex = m.head.experts[l]
+    let (e, k) = (c.embd, c.experts_used)
+    let route = times(layer.router, x, mut s)
+    add_bias(mut route, layer.router_bias)
+    let uses: Vec<Vec<Use>> = []
+    for _ in 0..c.experts { uses.push([]) }
+    for t in 0..n {
+        let r = route[t * c.experts..(t + 1) * c.experts]
+        let best: Vec<u64> = []
+        for i in 0..c.experts {
+            if best.len() == k && r[i] <= r[best[k - 1]] { continue }
+            best.push(i)
+            let at = best.len() - 1
+            while at > 0 && r[i] > r[best[at - 1]] {
+                best[at] = best[at - 1]
+                at -= 1
+            }
+            best[at] = i
+            best.truncate(k)
+        }
+        // Weights add up to 1 among the chosen ones, which is the same whether the softmax was over all experts or over them.
+        let top = r[best[0]]
+        let sum: f32 = 0.0
+        for i in best { sum += std.f32.exp(r[i] - top) }
+        for i in 0..k { uses[best[i]].push(Use { token: t.to_u32(), rank: i.to_u32(), by: std.f32.exp(r[best[i]] - top) / sum }) }
+        if s.tracing { for i in best { s.trace.push(i.to_u32()) } }
+    }
+    // Every result has its own place and they are added in the same order each time, so the numbers don't depend on
+    // which experts were in memory.
+    let parts: Vec<f32> = Vec.filled(n * k * e, 0.0)
+    let here: Vec<u64> = []
+    let away: Vec<u64> = []
+    for i in 0..c.experts {
+        if uses[i].len() == 0 { continue }
+        if s.cache.want(l * c.experts + i, uses[i].len()) { here.push(i) } else { away.push(i) }
+    }
+    let next: u64 = 0
+    let ready: Vec<Load> = []
+    let turn_no: u64 = 0
+    while turn_no == 0 || next < away.len() || ready.len() > 0 {
+        let loads: Vec<Load> = []
+        while next < away.len() && loads.len() < s.per_round {
+            loads.push(Load { expert: away[next], bytes: s.spare.pop() ?? std.bytes.Bytes.with_capacity(ex.stride) })
+            next += 1
+        }
+        let read: Vec<Load> = []
+        if loads.len() == 0 {
+            m.use_all(mut s, l, turn_no == 0, here, ready, uses, x, mut parts)
+        } else {
+            // The lock only lends the buffers to the thread that reads: nobody else asks for them until it is done.
+            let lent = std.sync.Mutex.new(move loads)
+            let fine = scope {
+                let job = fork { lent.with { mut v => fetch(m.fd, ex, mut v) } }
+                m.use_all(mut s, l, turn_no == 0, here, ready, uses, x, mut parts)
+                let t = std.perf.now_ns()
+                let ok = move job.join_ok()
+                s.times.waiting += std.perf.now_ns() - t
+                ok
+            }
+            read = std.sync.Mutex.into_inner(move lent)
+            if !fine { fail llmlab.pack.Problem { message: "the experts can't be read" } }
+        }
+        for a in move ready {
+            let Load { expert, bytes } = move a
+            let b = s.cache.offer(l * c.experts + expert, move bytes)
+            if s.spare.len() < s.per_round * 2 { s.spare.push(move b) }
+        }
+        ready = move read
+        turn_no += 1
+    }
+    let out: Vec<f32> = Vec.filled(n * e, 0.0)
+    for t in 0..n { for i in 0..k { llmlab.math.add_scaled(mut out.items.slice_mut(t * e, (t + 1) * e), parts[(t * k + i) * e..(t * k + i + 1) * e], 1.0) } }
+    out
+}
+
+/// Computes the experts that are in the cache (in the first round), or that were just read.
+fn Model.use_all(m: Model, mut s: Session, l: u64, cached: bool, here: [u64], ready: [Load], uses: [Vec<Use>], x: [f32], mut parts: Vec<f32>)
+needs { std.tasks.Tasks } {
+    if cached { for i in here { m.expert(s.cache, mut s.work, l, i, .None, uses[i], x, mut parts) } }
+    for a in ready { m.expert(s.cache, mut s.work, l, a.expert, .Some(a.bytes.view_of()), uses[a.expert], x, mut parts) }
+}
+
+fn Model.expert(m: Model, cache: llmlab.cache.Cache, mut work: Work, l: u64, i: u64, given: Option<[u8]>, uses: [Use], x: [f32], mut parts: Vec<f32>)
+needs { std.tasks.Tasks } {
+    let c = m.head.config
+    let layer = m.layers[l]
+    let ex = m.head.experts[l]
+    let w = if given is .Some(b) { b } else { cache.get(l * c.experts + i) }
+    let ff = c.expert_ff
+    let fi = llmlab.kern.Fmt.from_code(ex.fmt_in) ?? .Full
+    let fd = llmlab.kern.Fmt.from_code(ex.fmt_down) ?? .Full
+    let pick: Vec<u64> = []
+    for u in uses { pick.push(u.token.to_u64()) }
+    work.act.set(x, c.embd, pick, fi)
+    let both: Vec<f32> = []
+    llmlab.kern.matmul(fi, w[0..ex.in_bytes], ff * 2, work.act, mut both, mut work.tmp)
+    let mid: Vec<f32> = Vec.with_capacity(uses.len() * ff)
+    for r in 0..uses.len() {
+        let g = both.items.slice_mut(r * 2 * ff, (r * 2 + 1) * ff)
+        if layer.gate_bias.len() > 0 { llmlab.math.add_scaled(mut g, layer.gate_bias[i * ff..(i + 1) * ff], 1.0) }
+        let u = both[(r * 2 + 1) * ff..(r * 2 + 2) * ff].to_vec()
+        if layer.up_bias.len() > 0 { llmlab.math.add_scaled(mut u.view_of_mut(), layer.up_bias[i * ff..(i + 1) * ff], 1.0) }
+        let g2 = both[r * 2 * ff..(r * 2 + 1) * ff].to_vec()
+        if c.arch == "gpt-oss" { llmlab.math.swiglu_capped(mut g2.view_of_mut(), u) } else { llmlab.math.swiglu(mut g2.view_of_mut(), u) }
+        mid.append_copy(g2)
+    }
+    work.act.set(mid, ff, [], fd)
+    llmlab.kern.matmul(fd, w[ex.in_bytes..ex.bytes], c.embd, work.act, mut both, mut work.tmp)
+    for r in 0..uses.len() {
+        let at = (uses[r].token.to_u64() * c.experts_used + uses[r].rank.to_u64()) * c.embd
+        let dst = parts.items.slice_mut(at, at + c.embd)
+        let src = both[r * c.embd..(r + 1) * c.embd]
+        if layer.down_bias.len() > 0 {
+            let b = layer.down_bias[i * c.embd..(i + 1) * c.embd]
+            for j in 0..c.embd { dst[j] = (src[j] + b[j]) * uses[r].by }
+        } else { for j in 0..c.embd { dst[j] = src[j] * uses[r].by } }
+    }
+}

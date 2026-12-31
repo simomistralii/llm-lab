@@ -1,0 +1,260 @@
+/// Reads the weight formats of GGUF files: values one row at a time, or whole matrices moved into the order of `llmlab.kern`.
+namespace llmlab.repack
+
+/// `ggml_type` numbers.
+pub const F32: u32 = 0
+pub const F16: u32 = 1
+pub const Q4_0: u32 = 2
+pub const Q8_0: u32 = 8
+pub const Q4_K: u32 = 12
+pub const Q6_K: u32 = 14
+pub const BF16: u32 = 30
+pub const MXFP4: u32 = 39
+
+@derive(Copy) pub struct Unsupported { kind: u32 }
+
+/// Values per block and bytes per block.
+pub fn layout(kind: u32) -> (u64, u64) fails { Unsupported } {
+    match kind {
+        F32 => (1, 4), F16 | BF16 => (1, 2), Q4_0 => (32, 18), Q8_0 => (32, 34),
+        Q4_K => (256, 144), Q6_K => (256, 210), MXFP4 => (32, 17),
+        _ => fail Unsupported { kind },
+    }
+}
+
+pub fn row_bytes(kind: u32, cols: u64) -> u64 fails { Unsupported } {
+    let (n, size) = layout(kind)?
+    if cols % n != 0 { fail Unsupported { kind } }
+    cols / n * size
+}
+
+/// The packed format that holds the weights of `kind`.
+pub fn target(kind: u32) -> llmlab.kern.Fmt fails { Unsupported } {
+    match kind {
+        F32 | F16 | BF16 => .Full, Q4_0 => .Nib, Q8_0 => .Byte, Q4_K => .Knib, Q6_K => .Half, MXFP4 => .Mx,
+        _ => fail Unsupported { kind },
+    }
+}
+
+@inline
+fn u16_at(b: [u8], at: u64) -> u16 { b[at].to_u16() | (b[at + 1].to_u16() << 8) }
+
+@inline
+fn half_at(b: [u8], at: u64) -> f32 { std.f16.from_bits(u16_at(b, at)).to_f32() }
+
+@inline
+fn f32_at(b: [u8], at: u64) -> f32 { std.f32.from_bits(u16_at(b, at).to_u32() | (u16_at(b, at + 2).to_u32() << 16)) }
+
+/// The scale and minimum of part `j` of 8 of a `Q4_K` block, from its 12 bytes of 6-bit numbers.
+fn small(b: [u8], j: u64) -> (u8, u8) {
+    if j < 4 { (b[j] & 63, b[4 + j] & 63) }
+    else {
+        let both = b[8 + j - 4]
+        ((both & 15) | ((b[j - 4] >> 6) << 4), (both >> 4) | ((b[4 + j - 4] >> 6) << 4))
+    }
+}
+
+/// The 256 numbers of a `Q6_K` block, from -32 to 31.
+fn sixes(b: [u8], mut out: [i8; 256]) {
+    for half in 0..2u64 {
+        let ql = b[half * 64..half * 64 + 64]
+        let qh = b[128 + half * 32..160 + half * 32]
+        for l in 0..32u64 {
+            let h = qh[l]
+            let at = half * 128 + l
+            out[at] = ((ql[l] & 15) | ((h & 3) << 4)).to_i8() - 32
+            out[at + 32] = ((ql[l + 32] & 15) | (((h >> 2) & 3) << 4)).to_i8() - 32
+            out[at + 64] = ((ql[l] >> 4) | (((h >> 4) & 3) << 4)).to_i8() - 32
+            out[at + 96] = ((ql[l + 32] >> 4) | ((h >> 6) << 4)).to_i8() - 32
+        }
+    }
+}
+
+const MX: [f32; 16] = [0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0]
+
+/// The values of a row.
+pub fn to_f32(kind: u32, src: [u8], mut out: [f32]) fails { Unsupported } {
+    let n = out.len()
+    match kind {
+        F32 => { for i in 0..n { out[i] = f32_at(src, i * 4) } }
+        F16 => { for i in 0..n { out[i] = half_at(src, i * 2) } }
+        BF16 => { for i in 0..n { out[i] = std.f32.from_bits(u16_at(src, i * 2).to_u32() << 16) } }
+        Q4_0 => {
+            for b in 0..n / 32 {
+                let s = src[b * 18..b * 18 + 18]
+                let d = half_at(s, 0)
+                for i in 0..16u64 {
+                    out[b * 32 + i] = d * ((s[2 + i] & 15).to_f32() - 8.0)
+                    out[b * 32 + 16 + i] = d * ((s[2 + i] >> 4).to_f32() - 8.0)
+                }
+            }
+        }
+        Q8_0 => {
+            for b in 0..n / 32 {
+                let s = src[b * 34..b * 34 + 34]
+                let d = half_at(s, 0)
+                for i in 0..32u64 { out[b * 32 + i] = d * s[2 + i].to_i8().to_f32() }
+            }
+        }
+        MXFP4 => {
+            for b in 0..n / 32 {
+                let s = src[b * 17..b * 17 + 17]
+                let d: f32 = if s[0] < 2 { 0.0 } else { std.f32.from_bits((s[0].to_u32() - 1) << 23) }
+                for i in 0..16u64 {
+                    out[b * 32 + i] = d * MX[(s[1 + i] & 15).to_u64()]
+                    out[b * 32 + 16 + i] = d * MX[(s[1 + i] >> 4).to_u64()]
+                }
+            }
+        }
+        Q4_K => {
+            for b in 0..n / 256 {
+                let s = src[b * 144..b * 144 + 144]
+                let d = half_at(s, 0)
+                let low = half_at(s, 2)
+                for j in 0..8u64 {
+                    let (ls, lm) = small(s[4..16], j)
+                    let scale = d * ls.to_f32()
+                    let min = low * lm.to_f32()
+                    let qs = s[16 + j / 2 * 32..48 + j / 2 * 32]
+                    for i in 0..32u64 {
+                        let q = if j % 2 == 0 { qs[i] & 15 } else { qs[i] >> 4 }
+                        out[b * 256 + j * 32 + i] = scale * q.to_f32() - min
+                    }
+                }
+            }
+        }
+        Q6_K => {
+            let q: [i8; 256] = [0; 256]
+            for b in 0..n / 256 {
+                let s = src[b * 210..b * 210 + 210]
+                let d = half_at(s, 208)
+                sixes(s, mut q)
+                for i in 0..256u64 { out[b * 256 + i] = d * s[192 + i / 16].to_i8().to_f32() * q[i].to_f32() }
+            }
+        }
+        _ => fail Unsupported { kind },
+    }
+}
+
+/// Where kernels expect weight `i` of 32 of row `r` of 8: a byte, and whether it is the upper half of it.
+@inline(always)
+fn nib_at(r: u64, i: u64) -> (u64, bool) {
+    let p = i / 2
+    (p / 4 * 32 + r * 4 + i % 2 * 2 + p % 4 / 2, p % 2 == 1)
+}
+
+@inline(always)
+fn mx_at(r: u64, i: u64) -> (u64, bool) {
+    let p = i / 2
+    (p / 2 * 16 + r * 2 + i % 2, p % 2 == 1)
+}
+
+@inline(always)
+fn byte_at(r: u64, i: u64) -> u64 {
+    let p = i / 2
+    p / 2 * 32 + r * 4 + i % 2 * 2 + p % 2
+}
+
+@inline(always)
+fn put_half(mut out: [u8], at: u64, src: [u8], from: u64) {
+    out[at] = src[from]
+    out[at + 1] = src[from + 1]
+}
+
+/// Moves `rows` rows of `src` into packed order. `out` has `Fmt.bytes` bytes and may hold anything.
+pub fn matrix(kind: u32, src: [u8], rows: u64, cols: u64, mut out: [u8]) fails { Unsupported } {
+    let f = target(kind)?
+    let each = row_bytes(kind, cols)?
+    let size = f.group_bytes(cols)
+    for i in 0..out.len() { out[i] = 0 }
+    // The missing rows of the last group. Weights of 0 for formats whose zero isn't the number 0 don't matter, because
+    // their scales are 0.
+    let whole: Vec<f32> = if f == .Full { Vec.filled(cols, 0.0) } else { [] }
+    let q: [i8; 256] = [0; 256]
+    for row in 0..rows {
+        let r = row % 8
+        let from = src[row * each..(row + 1) * each]
+        pack_row(kind, f, from, r, cols, mut whole, mut q, mut out[row / 8 * size..(row / 8 + 1) * size])?
+    }
+}
+
+fn pack_row(kind: u32, f: llmlab.kern.Fmt, from: [u8], r: u64, cols: u64, mut whole: Vec<f32>, mut q: [i8; 256], mut g: [u8]) fails { Unsupported } {
+    match f {
+        .Full => {
+            to_f32(kind, from, mut whole)?
+            for c in 0..cols {
+                let bits = whole[c].to_bits()
+                let at = c * 32 + r * 4
+                g[at] = bits.to_u8()
+                g[at + 1] = (bits >> 8).to_u8()
+                g[at + 2] = (bits >> 16).to_u8()
+                g[at + 3] = (bits >> 24).to_u8()
+            }
+        }
+        .Nib => {
+            for b in 0..cols / 32 {
+                let s = from[b * 18..b * 18 + 18]
+                put_half(mut g, b * 144 + r * 2, s, 0)
+                for i in 0..32u64 {
+                    let v = if i < 16 { s[2 + i] & 15 } else { s[2 + i - 16] >> 4 }
+                    let (at, upper) = nib_at(r, i)
+                    g[b * 144 + 16 + at] = g[b * 144 + 16 + at] | if upper { v << 4 } else { v }
+                }
+            }
+        }
+        .Mx => {
+            for b in 0..cols / 32 {
+                let s = from[b * 17..b * 17 + 17]
+                g[b * 136 + r] = s[0]
+                for i in 0..32u64 {
+                    let v = if i < 16 { s[1 + i] & 15 } else { s[1 + i - 16] >> 4 }
+                    let (at, upper) = mx_at(r, i)
+                    g[b * 136 + 8 + at] = g[b * 136 + 8 + at] | if upper { v << 4 } else { v }
+                }
+            }
+        }
+        .Byte => {
+            for b in 0..cols / 32 {
+                let s = from[b * 34..b * 34 + 34]
+                put_half(mut g, b * 272 + r * 2, s, 0)
+                for i in 0..32u64 { g[b * 272 + 16 + byte_at(r, i)] = s[2 + i] }
+            }
+        }
+        .Knib => {
+            for b in 0..cols / 256 {
+                let s = from[b * 144..b * 144 + 144]
+                let base = b * 1184
+                put_half(mut g, base + r * 2, s, 0)
+                put_half(mut g, base + 16 + r * 2, s, 2)
+                for j in 0..8u64 {
+                    let part = base + 32 + j * 144
+                    let (ls, lm) = small(s[4..16], j)
+                    g[part + r] = ls
+                    g[part + 8 + r] = lm
+                    let qs = s[16 + j / 2 * 32..48 + j / 2 * 32]
+                    for i in 0..32u64 {
+                        let v = if j % 2 == 0 { qs[i] & 15 } else { qs[i] >> 4 }
+                        let (at, upper) = nib_at(r, i)
+                        g[part + 16 + at] = g[part + 16 + at] | if upper { v << 4 } else { v }
+                    }
+                }
+            }
+        }
+        .Half => {
+            for b in 0..cols / 256 {
+                let s = from[b * 210..b * 210 + 210]
+                let d = half_at(s, 208)
+                sixes(s, mut q)
+                for j in 0..8u64 {
+                    let part = b * 2304 + j * 288
+                    for h in 0..2u64 {
+                        let bits = (d * s[192 + j * 2 + h].to_i8().to_f32()).to_f16().to_bits()
+                        g[part + h * 16 + r * 2] = bits.to_u8()
+                        g[part + h * 16 + r * 2 + 1] = (bits >> 8).to_u8()
+                    }
+                    for i in 0..32u64 { g[part + 32 + byte_at(r, i)] = q[j * 32 + i].to_u8() }
+                }
+            }
+        }
+    }
+}

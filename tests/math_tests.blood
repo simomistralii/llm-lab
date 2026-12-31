@@ -1,0 +1,10 @@
+namespace llmlab.math_tests
+
+test "exp8 is close to exp" (seed: u64, mut t: std.Tape) {
+    for _ in 0..200u64 {
+        let x = (t.pick(170000).to_f32() - 85000.0) / 1000.0
+        let got = llmlab.math.exp8(std.simd.f32x8.splat(x)).lane(3)
+        let want = std.f32.exp(x)
+        assert (got - want).abs() <= want * 0.000001
+    }
+}

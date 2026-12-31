@@ -1,0 +1,279 @@
+/// Text to tokens and back: byte-level BPE with the word rules of GPT-2, Llama 3, Qwen and GPT-4o.
+namespace llmlab.tokenizer
+
+@derive(Copy, Eq) enum Rules { Gpt2, Llama3, Qwen, O200k }
+
+pub struct Tokenizer {
+    rules: Rules,
+    ends: std.bytes.Bytes,
+    texts: std.bytes.Bytes,
+    kinds: std.bytes.Bytes,
+    singles: std.bytes.Bytes,
+    merges: std.bytes.Bytes,
+    words: std.bytes.Bytes,
+    /// Tokens such as `<|im_start|>` that text can name.
+    special: Vec<u32>,
+    bos: i64, eos: i64, eot: i64, add_bos: bool,
+    chat: Chat,
+}
+
+/// How a model wants a conversation written.
+@derive(Copy, Eq) pub enum Chat { Plain, ChatMl, Llama3, Harmony }
+
+@inline(always)
+fn u32_at(b: [u8], i: u64) -> u32 {
+    let p = b[i * 4..i * 4 + 4]
+    p[0].to_u32() | (p[1].to_u32() << 8) | (p[2].to_u32() << 16) | (p[3].to_u32() << 24)
+}
+
+pub fn open(m: llmlab.model.Model) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, llmlab.pack.Problem } {
+    load(m.fd, m.head.vocab)?
+}
+
+pub fn load(fd: std.os.Fd, v: llmlab.pack.Vocab) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, llmlab.pack.Problem } {
+    let rules: Rules = match v.pre {
+        "gpt-2" | "" | "default" => .Gpt2,
+        "llama-bpe" | "llama3" | "llama-v3" | "smaug-bpe" => .Llama3,
+        "qwen2" | "deepseek-r1-qwen" => .Qwen,
+        "gpt-4o" | "llama4" => .O200k,
+        _ => fail llmlab.pack.Problem { message: "the word rules ${v.pre} of this tokenizer aren't supported yet" },
+    }
+    let kinds = llmlab.pack.read(fd, v.kinds.at, v.kinds.len)?
+    let special: Vec<u32> = []
+    for i in 0..kinds.len() { if kinds.view_of()[i] == 3 || kinds.view_of()[i] == 4 { special.push(i.to_u32()) } }
+    let t = v.template
+    let chat: Chat = if t.contains("<|im_start|>") { .ChatMl } else if t.contains("<|start_header_id|>") { .Llama3 }
+        else if t.contains("<|start|>") && t.contains("<|channel|>") { .Harmony } else { .Plain }
+    Tokenizer {
+        rules, ends: llmlab.pack.read(fd, v.ends.at, v.ends.len)?, texts: llmlab.pack.read(fd, v.texts.at, v.texts.len)?,
+        kinds: move kinds, singles: llmlab.pack.read(fd, v.singles.at, v.singles.len)?, merges: llmlab.pack.read(fd, v.merges.at, v.merges.len)?,
+        words: llmlab.pack.read(fd, v.words.at, v.words.len)?,
+        special: move special, bos: v.bos, eos: v.eos, eot: v.eot, add_bos: v.add_bos, chat,
+    }
+}
+
+/// The bytes of a token.
+pub fn Tokenizer.text(t: Tokenizer, id: u32) -> [u8] {
+    let i = id.to_u64()
+    let from = if i == 0 { 0 } else { u32_at(t.ends.view_of(), i - 1).to_u64() }
+    t.texts.view_of()[from..u32_at(t.ends.view_of(), i).to_u64()]
+}
+
+/// Whether a reply ends with this token.
+pub fn Tokenizer.ends_reply(t: Tokenizer, id: u32) -> bool {
+    let i = id.to_i64()
+    if i == t.eos || i == t.eot { return true }
+    if t.kinds.view_of()[id.to_u64()] != 3 { return false }
+    let s = std.text.from_utf8_lossy(t.text(id))
+    match s { "<|im_end|>" | "<|eot_id|>" | "<|return|>" | "<|call|>" | "<|endoftext|>" => true, _ => false }
+}
+
+/// Tokens of `text`, whose special tokens count as such if `special`.
+pub fn Tokenizer.encode(t: Tokenizer, text: str, start: bool, special: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if start && t.add_bos && t.bos >= 0 { out.push(t.bos.to_u32()) }
+    let b: [u8] = std.bytes.of_str(text)
+    let from: u64 = 0
+    if special {
+        let at: u64 = 0
+        while at < b.len() {
+            let best: Option<(u32, u64)> = .None
+            for id in t.special {
+                let s = t.text(id)
+                if s.len() > 0 && s[0] == b[at] && b.len() - at >= s.len() && b[at..at + s.len()] == s {
+                    let longer = if best is .Some((_, n)) { s.len() > n } else { true }
+                    if longer { best = .Some((id, s.len())) }
+                }
+            }
+            if best is .Some((id, n)) {
+                t.split(b[from..at], mut out)
+                out.push(id)
+                at += n
+                from = at
+            } else { at += 1 }
+        }
+    }
+    t.split(b[from..b.len()], mut out)
+    out
+}
+
+/// The characters of a text with their kinds and where they start.
+struct Chars { c: Vec<u32>, kind: Vec<u32>, at: Vec<u64> }
+
+fn Tokenizer.split(t: Tokenizer, b: [u8], mut out: Vec<u32>) {
+    if b.len() == 0 { return }
+    let text = std.text.from_utf8_lossy(b)
+    let s = Chars { c: [], kind: [], at: [] }
+    let at: u64 = 0
+    for ch in text.chars() {
+        let c: u32 = ch
+        s.c.push(c)
+        s.kind.push(llmlab.unicode.kind(c))
+        s.at.push(at)
+        at += if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+    }
+    s.at.push(at)
+    let bytes = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < s.c.len() {
+        let n = s.word(t.rules, i)
+        t.merge(bytes[s.at[i]..s.at[i + n]], mut out)
+        i += n
+    }
+}
+
+fn letter(k: u32) -> bool { k == llmlab.unicode.UPPER || k == llmlab.unicode.LOWER || k == llmlab.unicode.LETTER }
+fn upper(k: u32) -> bool { k == llmlab.unicode.UPPER || k == llmlab.unicode.LETTER || k == llmlab.unicode.MARK }
+fn lower(k: u32) -> bool { k == llmlab.unicode.LOWER || k == llmlab.unicode.LETTER || k == llmlab.unicode.MARK }
+
+/// Characters from `i` on whose kind passes `f`.
+fn Chars.many(s: Chars, i: u64, f: u32 -> bool) -> u64 {
+    let n: u64 = 0
+    while i + n < s.c.len() && f(s.kind[i + n]) { n += 1 }
+    n
+}
+
+fn Chars.breaks(s: Chars, i: u64, slash: bool) -> u64 {
+    let n: u64 = 0
+    while i + n < s.c.len() && (s.c[i + n] == 10 || s.c[i + n] == 13 || (slash && s.c[i + n] == 47)) { n += 1 }
+    n
+}
+
+/// `'s`, `'t`, `'re`, `'ve`, `'m`, `'ll` or `'d`.
+fn Chars.contraction(s: Chars, i: u64, any_case: bool) -> u64 {
+    if i + 1 >= s.c.len() || s.c[i] != 39 { return 0 }
+    let a = fold(s.c[i + 1], any_case)
+    if a == 115 || a == 116 || a == 109 || a == 100 { return 2 }
+    if i + 2 >= s.c.len() { return 0 }
+    let b = fold(s.c[i + 2], any_case)
+    if (a == 114 && b == 101) || (a == 118 && b == 101) || (a == 108 && b == 108) { 3 } else { 0 }
+}
+
+/// Lower case for the letters of contractions, one of which has a second form: U+017F is a long s.
+fn fold(c: u32, any_case: bool) -> u32 {
+    if !any_case { c } else if c >= 65 && c <= 90 { c + 32 } else if c == 383 { 115 } else { c }
+}
+
+/// Upper case letters, then lower case ones, where letters without case and marks count as both.
+fn Chars.cased(s: Chars, i: u64) -> u64 {
+    let up = s.many(i) { k => upper(k) }
+    let from = i + up
+    // At least one lower case letter has to follow, so the run before gives back what it needs to.
+    while from > i && !(from < s.c.len() && lower(s.kind[from])) { from -= 1 }
+    if from < s.c.len() && lower(s.kind[from]) { return from - i + s.many(from) { k => lower(k) } }
+    0
+}
+
+/// Length of the word that starts at `i`.
+fn Chars.word(s: Chars, r: Rules, i: u64) -> u64 {
+    let k = s.kind[i]
+    let c = s.c[i]
+    let end = s.c.len()
+    if r != .O200k {
+        let n = s.contraction(i, r != .Gpt2)
+        if n > 0 { return n }
+    }
+    // Every rule lets a word start with one character that isn't part of it: only a space for GPT-2.
+    let lead = if r == .Gpt2 { c == 32 } else { !letter(k) && k != llmlab.unicode.NUMBER && c != 10 && c != 13 }
+    if r == .O200k {
+        let with = if lead { s.cased(i + 1) } else { 0 }
+        let n = if with > 0 { with + 1 } else { s.cased(i) }
+        if n == 0 {
+            let ups = if lead { s.many(i + 1) { k => upper(k) } } else { 0 }
+            n = if ups > 0 { ups + 1 } else { s.many(i) { k => upper(k) } }
+        }
+        if n > 0 { return n + s.contraction(i + n, true) }
+    } else {
+        let from = if lead { i + 1 } else { i }
+        let n = s.many(from) { k => letter(k) }
+        if n > 0 { return n + from - i }
+    }
+    let space = c == 32 && i + 1 < end
+    if r == .Gpt2 {
+        let from = if space { i + 1 } else { i }
+        let n = s.many(from) { k => k == llmlab.unicode.NUMBER }
+        if n > 0 { return n + from - i }
+    } else if k == llmlab.unicode.NUMBER {
+        return if r == .Qwen { 1 } else { std.num.min(3, s.many(i) { k => k == llmlab.unicode.NUMBER }) }
+    }
+    let from = if space { i + 1 } else { i }
+    let n = s.many(from) { k => k != llmlab.unicode.SPACE && !letter(k) && k != llmlab.unicode.NUMBER }
+    if n > 0 {
+        let all = n + from - i
+        return if r == .Gpt2 { all } else { all + s.breaks(i + all, r == .O200k) }
+    }
+    let blank = s.many(i) { k => k == llmlab.unicode.SPACE }
+    if r != .Gpt2 {
+        // Up to the last line break.
+        let last = blank
+        while last > 0 && s.c[i + last - 1] != 10 && s.c[i + last - 1] != 13 { last -= 1 }
+        if last > 0 { return last }
+    }
+    // Leaves one space for the word after.
+    if i + blank < end && blank > 1 { blank - 1 } else { std.num.max(1, blank) }
+}
+
+/// Looks up what two neighbouring tokens become: the rank of the merge and the new token.
+fn Tokenizer.pair(t: Tokenizer, left: u32, right: u32) -> Option<(u32, u32)> {
+    let m = t.merges.view_of()
+    let mask = m.len() / 16 - 1
+    let at = llmlab.pack.slot_of(left, right, mask)
+    while m[at * 16 + 15] != 255 {
+        if u32_at(m, at * 4) == left && u32_at(m, at * 4 + 1) == right { return .Some((u32_at(m, at * 4 + 2), u32_at(m, at * 4 + 3))) }
+        at = (at + 1) & mask
+    }
+    .None
+}
+
+/// The token whose text is `word`.
+fn Tokenizer.whole(t: Tokenizer, word: [u8]) -> Option<u32> {
+    let w = t.words.view_of()
+    let mask = w.len() / 4 - 1
+    let at = llmlab.pack.hash_of(word) & mask
+    while u32_at(w, at) != std.u32.MAX {
+        if t.text(u32_at(w, at)) == word { return .Some(u32_at(w, at)) }
+        at = (at + 1) & mask
+    }
+    .None
+}
+
+fn Tokenizer.merge(t: Tokenizer, word: [u8], mut out: Vec<u32>) {
+    // Llama 3 has words that no merge makes.
+    if t.rules == .Llama3 { if t.whole(word) is .Some(id) { out.push(id); return } }
+    let ids: Vec<u32> = []
+    for b in word {
+        let id = u32_at(t.singles.view_of(), b.to_u64())
+        if id != std.u32.MAX { ids.push(id) }
+    }
+    while ids.len() > 1 {
+        let best: u32 = std.u32.MAX
+        let made: u32 = 0
+        let place: u64 = 0
+        for i in 0..ids.len() - 1 {
+            if t.pair(ids[i], ids[i + 1]) is .Some((rank, id)) { if rank < best { best = rank; made = id; place = i } }
+        }
+        if best == std.u32.MAX { break }
+        ids[place] = made
+        for i in place + 1..ids.len() - 1 { ids[i] = ids[i + 1] }
+        ids.truncate(ids.len() - 1)
+    }
+    for id in ids { out.push(id) }
+}
+
+/// A user's message as the model expects it, ready for the reply.
+pub fn Tokenizer.ask(t: Tokenizer, prompt: str) -> Vec<u32> {
+    match t.chat {
+        .Plain => t.encode(prompt, true, false),
+        .ChatMl => t.framed("<|im_start|>user\n", prompt, "<|im_end|>\n<|im_start|>assistant\n"),
+        .Llama3 => t.framed("<|start_header_id|>user<|end_header_id|>\n\n", prompt, "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"),
+        .Harmony => t.framed("<|start|>user<|message|>", prompt, "<|end|><|start|>assistant"),
+    }
+}
+
+/// The prompt itself can't name special tokens.
+fn Tokenizer.framed(t: Tokenizer, before: str, prompt: str, after: str) -> Vec<u32> {
+    let out = t.encode(before, true, true)
+    out.append_copy(t.encode(prompt, false, false))
+    out.append_copy(t.encode(after, false, true))
+    out
+}
