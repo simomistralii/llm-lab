@@ -458,7 +458,6 @@ fn Model.mixture(m: Model, mut s: Session, l: u64, x: [f32], n: u64) -> Vec<f32>
 needs { std.sys.Fs, std.tasks.Tasks } fails { llmlab.pack.Problem } {
     let c = m.head.config
     let layer = m.layers[l]
-    let ex = m.head.experts[l]
     let (e, k) = (c.embd, c.experts_used)
     let route = times(layer.router, x, mut s)
     add_bias(mut route, layer.router_bias)

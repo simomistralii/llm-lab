@@ -79,12 +79,23 @@ jobs:
           clang -O2 -mavx2 -mfma -mf16c -shared -o nvcuda.dll gpu/fake_cuda.c
           ./llm-lab.exe check tiny.llm
           ./llm-lab.exe run tiny.llm --raw -p "ROMEO:" -n 60 --gpu --context 1024 --gpu-ram 78 --times
-          rm nvcuda.dll
       - name: Put the trial together
         run: |
           New-Item -ItemType Directory llm-lab-windows | Out-Null
           Copy-Item llm-lab.exe, tiny.llm, windows/essai.bat, LICENSE, THIRD-PARTY-NOTICES.md llm-lab-windows
           Compress-Archive llm-lab-windows llm-lab-windows.zip
+      - name: The trial runs, on the pretended GPU
+        shell: cmd
+        env:
+          NAME: tiny
+          RAM: 100
+        run: |
+          xcopy /I /Q llm-lab-windows trial
+          copy nvcuda.dll trial
+          call trial\essai.bat < nul
+          type trial\resultat.txt
+          findstr /C:"the GPU works" trial\resultat.txt
+          findstr /C:"reply:" trial\resultat.txt
       - uses: actions/upload-artifact@v4
         with:
           name: llm-lab-windows
