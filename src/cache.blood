@@ -5,7 +5,7 @@
 /// every token needs. A `half_life` near 0 would be "least recently used", and an endless one "least often used".
 namespace llmlab.cache
 
-const NOWHERE: u32 = std.u32.MAX
+pub const NOWHERE: u32 = std.u32.MAX
 
 pub struct Slot { expert: u32, bytes: std.bytes.Bytes }
 

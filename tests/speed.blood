@@ -30,3 +30,16 @@ pub fn bench_round(mut b: std.perf.Bencher) -> u64 {
     while b.step() { a.set(x, 2048, [], .Nib); n += 1 }
     n
 }
+
+/// A matrix that is much larger than the processor's caches.
+pub fn bench_large(mut b: std.perf.Bencher) -> u64 {
+    let (rows, cols) = (65536u64, 2048u64)
+    let w: Vec<u8> = Vec.filled(llmlab.kern.Fmt.Knib.bytes(rows, cols), 58)
+    let x: Vec<f32> = Vec.filled(cols, 0.5)
+    let a = llmlab.kern.Act.new()
+    a.set(x, cols, [], .Knib)
+    let y: Vec<f32> = Vec.filled(rows, 0.0)
+    let n: u64 = 0
+    while b.step() { llmlab.kern.groups(.Knib, w, 0, rows / 8, a, mut y); n += y[0].black_box().to_bits().to_u64() & 1 }
+    n
+}

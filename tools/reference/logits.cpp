@@ -1,5 +1,7 @@
 // Writes llama.cpp's logits for a list of tokens, as raw f32, to compare with `llm-lab logits`.
-// usage: ref-logits model.gguf 1,2,3 one|all > out.f32      (one: a token at a time, all: as one batch)
+// usage: ref-logits model.gguf 1,2,3 one|all [mapped] > out.f32
+// one: a token at a time, all: as one batch. mapped: use the weights where the file is mapped, without a rearranged copy.
+// Says on stderr how long the tokens took, without loading.
 #include "llama.h"
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +19,7 @@ int main(int argc, char ** argv) {
     const bool one = !strcmp(argv[3], "one");
     llama_backend_init();
     auto mp = llama_model_default_params();
+    if (argc > 4 && !strcmp(argv[4], "mapped")) mp.use_extra_bufts = false;
     llama_model * m = llama_model_load_from_file(argv[1], mp);
     if (!m) { fprintf(stderr, "cannot load\n"); return 1; }
     auto cp = llama_context_default_params();
@@ -25,6 +28,7 @@ int main(int argc, char ** argv) {
     cp.type_k = cp.type_v = GGML_TYPE_F32;
     llama_context * c = llama_init_from_model(m, cp);
     const int nv = llama_vocab_n_tokens(llama_model_get_vocab(m));
+    const int64_t t0 = llama_time_us();
     llama_batch b = llama_batch_init(ids.size(), 0, 1);
     for (size_t i = 0; i < ids.size();) {
         b.n_tokens = 0;
@@ -36,5 +40,6 @@ int main(int argc, char ** argv) {
         if (llama_decode(c, b)) { fprintf(stderr, "decode failed\n"); return 1; }
         for (int k = 0; k < b.n_tokens; k++) fwrite(llama_get_logits_ith(c, k), sizeof(float), nv, stdout);
     }
+    fprintf(stderr, "%zu tokens in %.2f s\n", ids.size(), (llama_time_us() - t0) / 1e6);
     return 0;
 }

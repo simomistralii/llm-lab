@@ -70,6 +70,21 @@ fn choose(scores: [f32], heat: f32, least: f32, mut r: std.rand.Rng) -> u32 {
     best.to_u32()
 }
 
+/// Up to `most` tokens that may come next: what followed the last few tokens when they came earlier.
+fn guess(ids: [u32], most: u64) -> Vec<u32> {
+    let n = ids.len()
+    for size in [4u64, 3, 2] {
+        if n <= size { continue }
+        let end = ids[n - size..n]
+        let at = n - size
+        while at > 0 {
+            at -= 1
+            if ids[at..at + size] == end { return ids[at + size..std.num.min(n, at + size + most)].to_vec() }
+        }
+    }
+    []
+}
+
 /// Bytes at the end of `b` that start a character without finishing it.
 fn unfinished(b: [u8]) -> u64 {
     for n in 1..std.num.min(4, b.len() + 1) {
@@ -92,11 +107,13 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
     let t = llmlab.tokenizer.open(m)?
     let s = m.session(limits(args)?, spill(args)?)?
     defer s.close()
+    if has(args, "--warm") { m.warm(mut s)? }
     let prompt = option(args, "-p", "")
     let file = option(args, "-f", "")
     if !file.is_empty() { prompt = std.text.from_utf8_lossy(std.sys.Fs.read(file)?) }
     let ids = if has(args, "--raw") { t.encode(prompt, true, true) } else { t.ask(prompt) }
     if ids.len() == 0 { fail Usage { message: "give a prompt with -p or -f" } }
+    let asked = ids.len()
     let opened = std.perf.now_ns()
     let batch = std.num.max(1, number(args, "--batch", 512.0)?.to_u64())
     let scores: Vec<f32> = []
@@ -108,26 +125,53 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
     }
     let read = std.perf.now_ns()
     let (hits, misses) = (s.cache.hits, s.cache.misses)
+    let spent = s.times
     let count = number(args, "-n", 256.0)?.to_u64()
     let heat = number(args, "--temp", 0.0)?.to_f32()
     let r = std.rand.seeded(number(args, "--seed", 1.0)?.to_u64())
+    let most = std.num.min(number(args, "--guess", 0.0)?.to_u64(), llmlab.kv.REGRET - 1)
     let held = std.bytes.Bytes.new()
     let made: u64 = 0
-    while made < count {
-        let id = choose(scores, heat, 0.05, mut r)
-        if t.ends_reply(id) { break }
+    let guessed: u64 = 0
+    let right: u64 = 0
+    let next = choose(scores, heat, 0.05, mut r)
+    while made < count && !t.ends_reply(next) {
+        // `next` is certain. The guesses after it are computed in the same pass, and count as far as they turn out right.
+        let batch: Vec<u32> = [next]
+        ids.push(next)
+        if most > 0 { batch.append_copy(guess(ids, std.num.min(most, count - made - 1))) }
         made += 1
-        held.push_bytes(t.text(id))
+        held.push_bytes(t.text(next))
         let ready = held.len() - unfinished(held.view_of())
         std.sys.Stdio.write_out(held.view_of()[0..ready])?
         held.consume(ready)
-        if made < count { scores = m.run(mut s, [id], false)? }
+        if made == count { break }
+        let all = m.run(mut s, batch, true)?
+        let size = all.len() / batch.len()
+        let i: u64 = 0
+        next = choose(all[0..size], heat, 0.05, mut r)
+        while i + 1 < batch.len() && next == batch[i + 1] && !t.ends_reply(next) {
+            i += 1
+            made += 1
+            ids.push(next)
+            held.push_bytes(t.text(next))
+            next = choose(all[i * size..(i + 1) * size], heat, 0.05, mut r)
+        }
+        guessed += batch.len() - 1
+        right += i
+        s.kv.drop(batch.len() - 1 - i)
     }
+    std.sys.Stdio.write_out(held.view_of())?
     std.sys.Stdio.write_out("\n")?
     let done = std.perf.now_ns()
     std.sys.Stdio.eprintln("opened in ${ms(opened - began)} ms, first token after ${ms(read - began)} ms")
-    std.sys.Stdio.eprintln("prompt: ${ids.len()} tokens, ${speed(ids.len(), read - opened)} per second")
+    std.sys.Stdio.eprintln("prompt: $asked tokens, ${speed(asked, read - opened)} per second")
     if made > 1 { std.sys.Stdio.eprintln("reply: $made tokens, ${speed(made - 1, done - read)} per second") }
+    if guessed > 0 { std.sys.Stdio.eprintln("guesses: $right of $guessed right") }
+    if has(args, "--times") {
+        std.sys.Stdio.eprintln("prompt: attention ${ms(spent.attention)} ms, network ${ms(spent.network)} ms, output ${ms(spent.output)} ms")
+        std.sys.Stdio.eprintln("reply: attention ${ms(s.times.attention - spent.attention)} ms, network ${ms(s.times.network - spent.network)} ms, output ${ms(s.times.output - spent.output)} ms")
+    }
     let (h, w) = (s.cache.hits - hits, s.cache.misses - misses)
     if h + w > 0 { std.sys.Stdio.eprintln("experts while replying: ${h * 100 / (h + w)}% were in memory, ${s.cache.read / 1048576} MB read in all, ${ms(s.times.waiting)} ms waited for the disk") }
 }
@@ -150,12 +194,15 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
             let batch = number(args, "--batch", 512.0)?.to_u64()
             let out = std.bytes.Bytes.new()
             let at: u64 = 0
+            let began = std.perf.now_ns()
             while at < ids.len() {
                 let end = std.num.min(ids.len(), at + batch)
                 for x in m.run(mut s, ids[at..end], true)? { out.push_u32_le(x.to_bits()) }
                 at = end
             }
+            let took = std.perf.now_ns() - began
             std.sys.Stdio.write_out(out.view_of())?
+            std.sys.Stdio.eprintln("${ids.len()} tokens in ${ms(took)} ms")
             std.sys.Stdio.eprintln("experts: ${s.cache.hits} hits, ${s.cache.misses} misses; context pieces on disk: ${s.kv.away}")
         }
         "tokens" => {

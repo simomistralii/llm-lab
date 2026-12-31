@@ -66,3 +66,25 @@ test "every format gives the products of its own values" (seed: u64, mut t: std.
         }
     }
 }
+
+test "a vector gives the same bits alone and among others" (seed: u64, mut t: std.Tape) {
+    let (rows, cols, count) = (16u64, 512u64, 6u64)
+    for kind in [llmlab.repack.F32, llmlab.repack.Q4_0, llmlab.repack.Q8_0, llmlab.repack.Q4_K, llmlab.repack.Q6_K, llmlab.repack.MXFP4] {
+        let (n, _) = llmlab.repack.layout(kind)?
+        let src = blocks(kind, rows * cols / n, mut t)
+        let f = llmlab.repack.target(kind)?
+        let w: Vec<u8> = Vec.filled(f.bytes(rows, cols), 0)
+        llmlab.repack.matrix(kind, src, rows, cols, mut w)?
+        let x: Vec<f32> = []
+        for _ in 0..count * cols { x.push((t.pick(2001).to_f32() - 1000.0) / 500.0) }
+        let a = llmlab.kern.Act.new()
+        let (all, one, tmp): (Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [])
+        a.set(x, cols, [], f)
+        llmlab.kern.product(f, w, rows, a, mut all, mut tmp)
+        for v in 0..count {
+            a.set(x, cols, [v], f)
+            llmlab.kern.product(f, w, rows, a, mut one, mut tmp)
+            for r in 0..rows { assert one[r].to_bits() == all[v * rows + r].to_bits() }
+        }
+    }
+}

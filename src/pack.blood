@@ -442,8 +442,9 @@ needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Pr
     while it.next(s.head) is .Some(t) {
         let name = t.name.to_str(s.head) ?? ""
         if name.ends_with("_exps.weight") || name == "token_embd.weight" { continue }
-        if t.n_dims > 2 { fail Problem { message: "the tensor $name isn't supported yet" } }
-        if t.n_dims == 1 || name.ends_with(".bias") { list.push(plain(s, mut w, name, t)?) } else { list.push(matrix(s, mut w, name, t)?) }
+        // Some files give every tensor four dimensions.
+        if t.dims[2] != 1 || t.dims[3] != 1 { fail Problem { message: "the tensor $name isn't supported yet" } }
+        if t.dims[1] == 1 || name.ends_with(".bias") { list.push(plain(s, mut w, name, t)?) } else { list.push(matrix(s, mut w, name, t)?) }
     }
     // Models without an output matrix use their embeddings.
     if !s.tensors.contains("output.weight") { list.push(matrix(s, mut w, "output.weight", e)?) }

@@ -155,7 +155,39 @@ fn yarn_corner(c: llmlab.pack.Config, beta: f64) -> f64 {
 @derive(Copy) pub struct Times { attention: u64, network: u64, waiting: u64, output: u64 }
 
 /// Scratch memory of the matrix products.
-pub struct Work { act: llmlab.kern.Act, tmp: Vec<f32> }
+pub struct Work { act: llmlab.kern.Act, tmp: Vec<f32>, jobs: Vec<Job>, parts: Vec<Part> }
+
+/// One expert for the tokens that use it, and scratch memory for that.
+struct Job { expert: u64, load: u64, act: llmlab.kern.Act, both: Vec<f32>, mid: Vec<f32>, down: Vec<f32>, tmp: Vec<f32> }
+
+fn Job.new() -> Job { Job { expert: 0, load: 0, act: llmlab.kern.Act.new(), both: [], mid: [], down: [], tmp: [] } }
+
+/// Some groups of rows of matrix `job`, for one thread to multiply with.
+struct Part { job: u64, from: u64, to: u64, out: Vec<f32> }
+
+/// Cuts matrices of `rows` rows into parts, about three for each thread in all. Several matrices at once mean that
+/// the threads wait for each other only once.
+fn cut(mut parts: Vec<Part>, rows: [u64], count: u64) needs { std.tasks.Tasks } {
+    let all: u64 = 0
+    for r in rows { all += (r + 7) / 8 }
+    let step = std.num.max(1, all / (std.tasks.Tasks.width() * 3))
+    let n: u64 = 0
+    for j in 0..rows.len() {
+        let end = (rows[j] + 7) / 8
+        let at: u64 = 0
+        while at < end {
+            let to = if at + step * 3 / 2 >= end { end } else { at + step }
+            if n == parts.len() { parts.push(Part { job: 0, from: 0, to: 0, out: [] }) }
+            parts[n].job = j
+            parts[n].from = at
+            parts[n].to = to
+            llmlab.kern.size_f32(mut parts[n].out, (to - at) * 8 * count)
+            at = to
+            n += 1
+        }
+    }
+    parts.truncate(n)
+}
 
 pub struct Session {
     kv: llmlab.kv.Kv,
@@ -192,7 +224,7 @@ pub fn Model.session(m: Model, l: Limits, move spill: Option<std.os.Fd>) -> Sess
     }
     Session {
         kv: move kv, cache: llmlab.cache.Cache.new(c.layers * c.experts, slots, l.half_life), spare: [], per_round: round, spill: move spill,
-        times: Times { attention: 0, network: 0, waiting: 0, output: 0 }, work: Work { act: llmlab.kern.Act.new(), tmp: [] }, tracing: false, trace: [],
+        times: Times { attention: 0, network: 0, waiting: 0, output: 0 }, work: Work { act: llmlab.kern.Act.new(), tmp: [], jobs: [], parts: [] }, tracing: false, trace: [],
     }
 }
 
@@ -206,6 +238,32 @@ fn times(w: Weights, x: [f32], mut s: Session) -> Vec<f32> needs { std.tasks.Tas
     s.work.act.set(x, w.cols, [], w.fmt)
     llmlab.kern.matmul(w.fmt, w.bytes.view_of(), w.rows, s.work.act, mut out, mut s.work.tmp)
     out
+}
+
+/// Queries, keys and values.
+fn three(layer: Layer, x: [f32], mut s: Session) -> (Vec<f32>, Vec<f32>, Vec<f32>) needs { std.tasks.Tasks } {
+    if layer.q.fmt != layer.k.fmt || layer.q.fmt != layer.v.fmt { return (times(layer.q, x, mut s), times(layer.k, x, mut s), times(layer.v, x, mut s)) }
+    let fmt = layer.q.fmt
+    s.work.act.set(x, layer.q.cols, [], fmt)
+    let count = s.work.act.count
+    cut(mut s.work.parts, [layer.q.rows, layer.k.rows, layer.v.rows], count)
+    let act = s.work.act
+    std.tasks.par_for_chunks_mut(mut s.work.parts, 1) { _, mut o =>
+        let (from, to) = (o[0].from, o[0].to)
+        let w = match o[0].job { 0 => layer.q.bytes.view_of(), 1 => layer.k.bytes.view_of(), _ => layer.v.bytes.view_of() }
+        llmlab.kern.groups(fmt, w, from, to, act, mut o[0].out)
+    }
+    let q: Vec<f32> = Vec.filled(count * layer.q.rows, 0.0)
+    let k: Vec<f32> = Vec.filled(count * layer.k.rows, 0.0)
+    let v: Vec<f32> = Vec.filled(count * layer.v.rows, 0.0)
+    for p in s.work.parts {
+        match p.job {
+            0 => llmlab.kern.place(p.out, p.from, layer.q.rows, count, mut q),
+            1 => llmlab.kern.place(p.out, p.from, layer.k.rows, count, mut k),
+            _ => llmlab.kern.place(p.out, p.from, layer.v.rows, count, mut v),
+        }
+    }
+    (move q, move k, move v)
 }
 
 fn add_bias(mut x: Vec<f32>, bias: [f32]) {
@@ -292,9 +350,7 @@ needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Probl
     let layer = m.layers[l]
     let d = c.head_dim
     let eps = c.rms_eps.to_f32()
-    let q = times(layer.q, x, mut s)
-    let k = times(layer.k, x, mut s)
-    let v = times(layer.v, x, mut s)
+    let (q, k, v) = three(layer, x, mut s)
     add_bias(mut q, layer.q_bias)
     add_bias(mut k, layer.k_bias)
     add_bias(mut v, layer.v_bias)
@@ -462,46 +518,146 @@ needs { std.sys.Fs, std.tasks.Tasks } fails { llmlab.pack.Problem } {
     out
 }
 
+/// Fills the memory for experts before they are asked for, layer by layer, starting with the lowest numbers.
+pub fn Model.warm(m: Model, mut s: Session) needs { std.sys.Fs, std.tasks.Tasks } fails { llmlab.pack.Problem } {
+    let c = m.head.config
+    let room = s.cache.capacity - s.cache.slots.len()
+    let each = if c.layers > 0 { (room + c.layers - 1) / c.layers } else { 0 }
+    for l in 0..c.layers {
+        let loads: Vec<Load> = []
+        for i in 0..c.experts {
+            if loads.len() >= std.num.min(each, room) { break }
+            if s.cache.at[l * c.experts + i] == llmlab.cache.NOWHERE { loads.push(Load { expert: i, bytes: std.bytes.Bytes.with_capacity(m.head.experts[l].stride) }) }
+        }
+        room -= loads.len()
+        if !fetch(m.fd, m.head.experts[l], mut loads) { fail llmlab.pack.Problem { message: "the experts can't be read" } }
+        for a in move loads {
+            let Load { expert, bytes } = move a
+            let _ = s.cache.offer(l * c.experts + expert, move bytes)
+        }
+    }
+}
+
 /// Computes the experts that are in the cache (in the first round), or that were just read.
 fn Model.use_all(m: Model, mut s: Session, l: u64, cached: bool, here: [u64], ready: [Load], uses: [Vec<Use>], x: [f32], mut parts: Vec<f32>)
 needs { std.tasks.Tasks } {
-    if cached { for i in here { m.expert(s.cache, mut s.work, l, i, .None, uses[i], x, mut parts) } }
-    for a in ready { m.expert(s.cache, mut s.work, l, a.expert, .Some(a.bytes.view_of()), uses[a.expert], x, mut parts) }
-}
-
-fn Model.expert(m: Model, cache: llmlab.cache.Cache, mut work: Work, l: u64, i: u64, given: Option<[u8]>, uses: [Use], x: [f32], mut parts: Vec<f32>)
-needs { std.tasks.Tasks } {
     let c = m.head.config
-    let layer = m.layers[l]
     let ex = m.head.experts[l]
-    let w = if given is .Some(b) { b } else { cache.get(l * c.experts + i) }
-    let ff = c.expert_ff
+    let (e, ff) = (c.embd, c.expert_ff)
+    let n: u64 = 0
+    let old = if cached { here.len() } else { 0 }
+    for i in 0..old + ready.len() {
+        if n == s.work.jobs.len() { s.work.jobs.push(Job.new()) }
+        s.work.jobs[n].expert = if i < old { here[i] } else { ready[i - old].expert }
+        s.work.jobs[n].load = if i < old { std.u64.MAX } else { i - old }
+        n += 1
+    }
+    if n == 0 { return }
     let fi = llmlab.kern.Fmt.from_code(ex.fmt_in) ?? .Full
     let fd = llmlab.kern.Fmt.from_code(ex.fmt_down) ?? .Full
-    let pick: Vec<u64> = []
-    for u in uses { pick.push(u.token.to_u64()) }
-    work.act.set(x, c.embd, pick, fi)
-    let both: Vec<f32> = []
-    llmlab.kern.matmul(fi, w[0..ex.in_bytes], ff * 2, work.act, mut both, mut work.tmp)
-    let mid: Vec<f32> = Vec.with_capacity(uses.len() * ff)
-    for r in 0..uses.len() {
-        let g = both.items.slice_mut(r * 2 * ff, (r * 2 + 1) * ff)
-        if layer.gate_bias.len() > 0 { llmlab.math.add_scaled(mut g, layer.gate_bias[i * ff..(i + 1) * ff], 1.0) }
-        let u = both[(r * 2 + 1) * ff..(r * 2 + 2) * ff].to_vec()
-        if layer.up_bias.len() > 0 { llmlab.math.add_scaled(mut u.view_of_mut(), layer.up_bias[i * ff..(i + 1) * ff], 1.0) }
-        let g2 = both[r * 2 * ff..(r * 2 + 1) * ff].to_vec()
-        if c.arch == "gpt-oss" { llmlab.math.swiglu_capped(mut g2.view_of_mut(), u) } else { llmlab.math.swiglu(mut g2.view_of_mut(), u) }
-        mid.append_copy(g2)
+    let cache = s.cache
+    if n >= std.tasks.Tasks.width() * 2 {
+        // Enough experts for every thread: each does whole ones, whose weights then stay in its own cache.
+        std.tasks.par_for_chunks_mut(mut s.work.jobs.items.slice_mut(0, n), 1) { _, mut o =>
+            let i = o[0].expert
+            let w = if o[0].load == std.u64.MAX { cache.get(l * c.experts + i) } else { ready[o[0].load].bytes.view_of() }
+            o[0].first(fi, w[0..ex.in_bytes], ff * 2, x, e, uses[i])
+            m.middle(l, mut o[0])
+            o[0].second(fd, w[ex.in_bytes..ex.bytes], e, ff)
+        }
+    } else {
+        // Few experts: threads share them.
+        let count: u64 = 0
+        for i in 0..n { count = std.num.max(count, uses[s.work.jobs[i].expert].len()) }
+        let single = x.len() == e
+        for i in 0..if single { 1 } else { n } {
+            let who = picks(uses[s.work.jobs[i].expert])
+            s.work.jobs[i].act.set(x, e, who, fi)
+        }
+        cut(mut s.work.parts, Vec.filled(n, ff * 2), count)
+        s.work.multiply(cache, ready, l * c.experts, fi, 0, ex.in_bytes, single)
+        for i in 0..n {
+            let k = uses[s.work.jobs[i].expert].len()
+            llmlab.kern.size_f32(mut s.work.jobs[i].both, k * ff * 2)
+        }
+        for p in s.work.parts {
+            let k = uses[s.work.jobs[p.job].expert].len()
+            llmlab.kern.place(p.out[0..(p.to - p.from) * 8 * k], p.from, ff * 2, k, mut s.work.jobs[p.job].both)
+        }
+        for i in 0..n {
+            m.middle(l, mut s.work.jobs[i])
+            s.work.jobs[i].round_middle(fd, ff)
+        }
+        cut(mut s.work.parts, Vec.filled(n, e), count)
+        s.work.multiply(cache, ready, l * c.experts, fd, ex.in_bytes, ex.bytes, false)
+        for i in 0..n {
+            let k = uses[s.work.jobs[i].expert].len()
+            llmlab.kern.size_f32(mut s.work.jobs[i].down, k * e)
+        }
+        for p in s.work.parts {
+            let k = uses[s.work.jobs[p.job].expert].len()
+            llmlab.kern.place(p.out[0..(p.to - p.from) * 8 * k], p.from, e, k, mut s.work.jobs[p.job].down)
+        }
     }
-    work.act.set(mid, ff, [], fd)
-    llmlab.kern.matmul(fd, w[ex.in_bytes..ex.bytes], c.embd, work.act, mut both, mut work.tmp)
-    for r in 0..uses.len() {
-        let at = (uses[r].token.to_u64() * c.experts_used + uses[r].rank.to_u64()) * c.embd
-        let dst = parts.items.slice_mut(at, at + c.embd)
-        let src = both[r * c.embd..(r + 1) * c.embd]
-        if layer.down_bias.len() > 0 {
-            let b = layer.down_bias[i * c.embd..(i + 1) * c.embd]
-            for j in 0..c.embd { dst[j] = (src[j] + b[j]) * uses[r].by }
-        } else { for j in 0..c.embd { dst[j] = src[j] * uses[r].by } }
+    for i in 0..n {
+        let j = s.work.jobs[i]
+        let u = uses[j.expert]
+        for r in 0..u.len() {
+            let at = (u[r].token.to_u64() * c.experts_used + u[r].rank.to_u64()) * e
+            let dst = parts.items.slice_mut(at, at + e)
+            let src = j.down[r * e..(r + 1) * e]
+            let bias = m.layers[l].down_bias
+            if bias.len() > 0 { llmlab.math.add_scaled(mut dst, bias[j.expert * e..(j.expert + 1) * e], u[r].by) }
+            llmlab.math.add_scaled(mut dst, src, u[r].by)
+        }
+    }
+}
+
+fn picks(uses: [Use]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for u in uses { out.push(u.token.to_u64()) }
+    out
+}
+
+/// Multiplies all parts, with bytes `from..to` of the experts. They all have the same vector if `single`.
+fn Work.multiply(mut w: Work, cache: llmlab.cache.Cache, ready: [Load], first: u64, f: llmlab.kern.Fmt, from: u64, to: u64, single: bool) needs { std.tasks.Tasks } {
+    let jobs = w.jobs
+    std.tasks.par_for_chunks_mut(mut w.parts, 1) { _, mut o =>
+        let (from_group, to_group) = (o[0].from, o[0].to)
+        let j = jobs[o[0].job]
+        let b = if j.load == std.u64.MAX { cache.get(first + j.expert) } else { ready[j.load].bytes.view_of() }
+        let a = if single { jobs[0].act } else { j.act }
+        llmlab.kern.groups(f, b[from..to], from_group, to_group, a, mut o[0].out[0..(to_group - from_group) * 8 * a.count])
+    }
+}
+
+/// The first product of an expert, for the tokens that use it.
+fn Job.first(mut j: Job, f: llmlab.kern.Fmt, w: [u8], rows: u64, x: [f32], cols: u64, uses: [Use]) {
+    j.act.set(x, cols, picks(uses), f)
+    llmlab.kern.product(f, w, rows, j.act, mut j.both, mut j.tmp)
+}
+
+fn Job.second(mut j: Job, f: llmlab.kern.Fmt, w: [u8], rows: u64, cols: u64) {
+    j.round_middle(f, cols)
+    llmlab.kern.product(f, w, rows, j.act, mut j.down, mut j.tmp)
+}
+
+fn Job.round_middle(mut j: Job, f: llmlab.kern.Fmt, cols: u64) { j.act.set(j.mid, cols, [], f) }
+
+/// What happens between the two products of an expert, from `both` to `mid`.
+fn Model.middle(m: Model, l: u64, mut j: Job) {
+    let layer = m.layers[l]
+    let i = j.expert
+    let ff = m.head.config.expert_ff
+    let capped = m.head.config.arch == "gpt-oss"
+    let n = j.both.len() / (ff * 2)
+    llmlab.kern.size_f32(mut j.mid, n * ff)
+    for r in 0..n {
+        let g = j.mid.items.slice_mut(r * ff, (r + 1) * ff)
+        let _ = g.copy_from(j.both[r * 2 * ff..(r * 2 + 1) * ff])
+        if layer.gate_bias.len() > 0 { llmlab.math.add_scaled(mut g, layer.gate_bias[i * ff..(i + 1) * ff], 1.0) }
+        let u = j.both.items.slice_mut((r * 2 + 1) * ff, (r + 1) * 2 * ff)
+        if layer.up_bias.len() > 0 { llmlab.math.add_scaled(mut u, layer.up_bias[i * ff..(i + 1) * ff], 1.0) }
+        if capped { llmlab.math.swiglu_capped(mut g, u) } else { llmlab.math.swiglu(mut g, u) }
     }
 }

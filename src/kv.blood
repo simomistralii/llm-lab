@@ -57,9 +57,16 @@ pub fn Kv.memory(kv: Kv) -> u64 {
     (kv.pieces[0].len() - kv.away) * kv.pieces.len() * kv.shape.piece_bytes()
 }
 
-/// Moves the oldest full pieces to `fd` until the rest fits the limit. The newest piece always stays.
+/// The most tokens that [[Kv.drop]] can take back.
+pub const REGRET: u64 = 64
+
+/// Forgets the last `n` tokens.
+pub fn Kv.drop(mut kv: Kv, n: u64) { kv.len -= std.num.min(n, REGRET) }
+
+/// Moves the oldest full pieces to `fd` until the rest fits the limit. The newest piece always stays, and so does
+/// one that could still lose tokens.
 pub fn Kv.spill(mut kv: Kv, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let full = kv.len / SEG
+    let full = (kv.len - std.num.min(kv.len, REGRET)) / SEG
     while kv.memory() > kv.limit && kv.away < full && kv.away + 1 < kv.pieces[0].len() {
         for l in 0..kv.pieces.len() {
             let _ = std.sys.Fs.write_at(fd, kv.file_len, kv.pieces[l][kv.away].bytes.view_of())?

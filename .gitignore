@@ -4,3 +4,5 @@
 *.llm.part
 __pycache__/
 /llm-lab
+*.tmp
+!models/*.gguf
