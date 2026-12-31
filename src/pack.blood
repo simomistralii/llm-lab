@@ -371,7 +371,15 @@ pub fn open_header(fd: std.os.Fd) -> Header needs { std.sys.Fs } fails { std.sys
 }
 
 /// A GGUF file that is being read.
-struct Source { fd: std.os.Fd, head: Vec<u8>, info: gguf.Info, tensors: Map<str, gguf.TensorInfo> }
+/// A tensor, with its place in one of the files of a model.
+@derive(Copy) pub struct Tensor { file: u64, at: u64, len: u64, elem_type: u32, dims: [u64; 4] }
+
+/// A GGUF file, or all files of a model that comes in parts. `head` is the first one's.
+struct Source { files: Vec<std.os.Fd>, head: Vec<u8>, names: Vec<str>, tensors: Map<str, Tensor> }
+
+fn Source.read(s: Source, t: Tensor, from: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    read(s.files[t.file], t.at + from, len)?
+}
 
 fn Source.u64_or(s: Source, key: str, other: u64) -> u64 {
     if gguf.get_u32(s.head, key) is .Some(x) { return x.to_u64() }
@@ -437,24 +445,75 @@ fn Source.token(s: Source, key: str) -> i64 {
     if gguf.get_u32(s.head, key) is .Some(x) { x.to_i64() } else { -1 }
 }
 
-fn open_gguf(path: str) -> Source needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    let fd = std.sys.Fs.open(path, .Read)?
-    errdefer std.sys.Fs.close_quiet(move fd)
+/// The part of a file before its tensors, and what it says.
+fn front(fd: std.os.Fd) -> (Vec<u8>, gguf.Info) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let size = std.sys.Fs.size(fd)?
     let want: u64 = 4194304
     while true {
         let head = read(fd, 0, std.num.min(want, size))?.into_vec()
         let info = gguf.inspect_strict(head, size)
-        if info.is_ok() {
-            let tensors: Map<str, gguf.TensorInfo> = Map.new()
-            let it = gguf.TensorIter.new(info)
-            while it.next(head) is .Some(t) { tensors.insert(t.name.to_str(head) ?? "", t) }
-            return Source { fd: move fd, head: move head, info, tensors: move tensors }
-        }
-        if info.status != .NeedMoreBytes || want >= size { fail Problem { message: "not a valid GGUF file (${info.status})" } }
+        if info.is_ok() { return (move head, info) }
+        if info.status != .NeedMoreBytes || want >= size { fail Problem { message: if info.status == .TruncatedFile { "the GGUF file isn't complete: get it again" } else { "not a valid GGUF file (${info.status})" } } }
         want *= 4
     }
     fail Problem { message: "not a valid GGUF file" }
+}
+
+/// `name-00002-of-00004.gguf` gives `name`, 2 and 4.
+pub fn part_of(path: str) -> Option<(str, u64, u64)> {
+    let b = std.bytes.of_str(path)
+    let n = b.len()
+    if n < 20 || !path.ends_with(".gguf") || b[n - 20] != 45 || b[n - 19 + 5..n - 19 + 9] != std.bytes.of_str("-of-") { return .None }
+    let (at, all): (u64, u64) = (0, 0)
+    for i in 0..5u64 {
+        let (x, y) = (b[n - 19 + i], b[n - 10 + i])
+        if x < 48 || x > 57 || y < 48 || y > 57 { return .None }
+        at = at * 10 + (x - 48).to_u64()
+        all = all * 10 + (y - 48).to_u64()
+    }
+    if at == 0 || at > all { return .None }
+    .Some((std.text.from_utf8_lossy(b[0..n - 20]), at, all))
+}
+
+fn five(n: u64) -> str {
+    let s = "$n"
+    while s.len() < 5 { s = "0$s" }
+    s
+}
+
+/// All files of the model that `path` belongs to.
+pub fn parts(path: str) -> Vec<str> {
+    let .Some((name, _, all)) = part_of(path) else { return [path.clone()] }
+    let out: Vec<str> = []
+    for i in 1..all + 1 { out.push("$name-${five(i)}-of-${five(all)}.gguf") }
+    out
+}
+
+fn open_gguf(path: str) -> Source needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let s = Source { files: [], head: [], names: [], tensors: Map.new() }
+    errdefer s.close()
+    let paths = parts(path)
+    for i in 0..paths.len() {
+        s.files.push(std.sys.Fs.open(paths[i], .Read) catch {
+            std.sys.IoError { kind, path } => if i > 0 && kind == .NotFound {
+                fail Problem { message: "this model comes in ${paths.len()} files that belong in one folder, and $path isn't there" }
+            } else { fail std.sys.IoError { kind, path } },
+        })
+        let (head, info) = front(s.files[i])?
+        let it = gguf.TensorIter.new(info)
+        while it.next(head) is .Some(t) {
+            let name = t.name.to_str(head) ?? ""
+            if s.tensors.contains(name) { fail Problem { message: "two files of the model have the tensor $name" } }
+            s.names.push(name.clone())
+            s.tensors.insert(name, Tensor { file: i, at: info.data_offset + t.offset, len: t.byte_len, elem_type: t.elem_type, dims: t.dims })
+        }
+        if i == 0 { s.head = move head }
+    }
+    let count = gguf.get_u16(s.head, "split.count") ?? 1
+    if count.to_u64() > paths.len() { fail Problem { message: "this is one of $count files of a model: keep their names, which end with -00001-of-${five(count.to_u64())}.gguf and so on" } }
+    let all = gguf.get_i32(s.head, "split.tensors.count") ?? 0
+    if all > 0 && all.to_u64() != s.names.len() { fail Problem { message: "the files of the model don't belong together: it should have $all tensors and has ${s.names.len()}" } }
+    move s
 }
 
 struct Writer { fd: std.os.Fd, at: u64 }
@@ -605,20 +664,19 @@ fn vocab(s: Source, mut w: Writer) -> Vocab needs { std.sys.Fs } fails { std.sys
 const SLAB: u64 = 268435456
 
 /// Packs `rows` rows that start at `at` in the GGUF file, a slab at a time.
-fn matrix(s: Source, mut w: Writer, name: str, t: gguf.TensorInfo) -> Matrix
+fn matrix(s: Source, mut w: Writer, name: str, t: Tensor) -> Matrix
 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Problem, llmlab.repack.Unsupported } {
     let cols = t.dims[0]
     let rows = t.dims[1]
     let f = llmlab.repack.target(t.elem_type)?
     let each = llmlab.repack.row_bytes(t.elem_type, cols)?
-    let base = s.info.data_offset + t.offset
     let start = (w.at + ALIGN - 1) / ALIGN * ALIGN
     let step = std.num.max(1, SLAB / (each * 8)) * 8
     let from: u64 = 0
     w.at = start
     while from < rows {
         let n = std.num.min(step, rows - from)
-        let src = read(s.fd, base + from * each, n * each)?
+        let src = s.read(t, from * each, n * each)?
         let out: Vec<u8> = Vec.filled(f.bytes(n, cols), 0)
         let bytes = src.view_of()
         let bad = std.sync.Atomic.new(false)
@@ -634,10 +692,10 @@ needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Problem, llmlab.r
     Matrix { name: name.clone(), fmt: f.code(), rows, cols, piece: Piece { at: start, len: w.at - start } }
 }
 
-fn plain(s: Source, mut w: Writer, name: str, t: gguf.TensorInfo) -> Matrix
+fn plain(s: Source, mut w: Writer, name: str, t: Tensor) -> Matrix
 needs { std.sys.Fs } fails { std.sys.IoError, Problem, llmlab.repack.Unsupported } {
     let n = t.dims[0] * t.dims[1]
-    let src = read(s.fd, s.info.data_offset + t.offset, t.byte_len)?
+    let src = s.read(t, 0, t.len)?
     let v: Vec<f32> = Vec.filled(n, 0.0)
     llmlab.repack.to_f32(t.elem_type, src.view_of(), mut v)?
     let out: Vec<u8> = []
@@ -648,13 +706,13 @@ needs { std.sys.Fs } fails { std.sys.IoError, Problem, llmlab.repack.Unsupported
 }
 
 /// Copies a tensor as it is.
-fn Writer.carry(mut w: Writer, s: Source, t: gguf.TensorInfo) -> Piece needs { std.sys.Fs } fails { std.sys.IoError, Problem, llmlab.repack.Unsupported } {
+fn Writer.carry(mut w: Writer, s: Source, t: Tensor) -> Piece needs { std.sys.Fs } fails { std.sys.IoError, Problem, llmlab.repack.Unsupported } {
     let raw = llmlab.repack.row_bytes(t.elem_type, t.dims[0])? * t.dims[1]
     let p = Piece { at: (w.at + ALIGN - 1) / ALIGN * ALIGN, len: raw }
     w.at = p.at
     let done: u64 = 0
     while done < raw {
-        let b = read(s.fd, s.info.data_offset + t.offset + done, std.num.min(SLAB, raw - done))?
+        let b = s.read(t, done, std.num.min(SLAB, raw - done))?
         let _ = std.sys.Fs.write_at(w.fd, w.at, b.view_of())?
         w.at += b.len()
         done += b.len()
@@ -663,12 +721,12 @@ fn Writer.carry(mut w: Writer, s: Source, t: gguf.TensorInfo) -> Piece needs { s
 }
 
 /// Where the experts of a tensor are.
-@derive(Copy) struct Slices { at: u64, each: u64, kind: u32, rows: u64, cols: u64 }
+@derive(Copy) struct Slices { file: u64, at: u64, each: u64, kind: u32, rows: u64, cols: u64 }
 
 fn slices(s: Source, name: str) -> Slices fails { Problem, llmlab.repack.Unsupported } {
     let t = s.tensors.get(name) catch { _ => fail Problem { message: "the model has no $name" } }
     let each = llmlab.repack.row_bytes(t.elem_type, t.dims[0])? * t.dims[1]
-    Slices { at: s.info.data_offset + t.offset, each, kind: t.elem_type, rows: t.dims[1], cols: t.dims[0] }
+    Slices { file: t.file, at: t.at, each, kind: t.elem_type, rows: t.dims[1], cols: t.dims[0] }
 }
 
 fn experts(s: Source, mut w: Writer, layer: u64, count: u64) -> Experts
@@ -680,7 +738,7 @@ needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Problem, llmlab.r
         // One tensor has both: the gate's rows, then the others, for each expert.
         gate.each /= 2
         gate.rows /= 2
-        up = Slices { at: gate.at + gate.each, each: gate.each, kind: gate.kind, rows: gate.rows, cols: gate.cols }
+        up = Slices { file: gate.file, at: gate.at + gate.each, each: gate.each, kind: gate.kind, rows: gate.rows, cols: gate.cols }
     }
     let far: u64 = if joint { 2 } else { 1 }
     let down = slices(s, "blk.$layer.ffn_down_exps.weight")?
@@ -695,10 +753,10 @@ needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Problem, llmlab.r
     let e: u64 = 0
     while e < count {
         let n = std.num.min(batch, count - e)
-        let a = read(s.fd, gate.at + e * gate.each * far, n * gate.each * far)?
-        let b = if joint { a } else { read(s.fd, up.at + e * up.each, n * up.each)? }
+        let a = read(s.files[gate.file], gate.at + e * gate.each * far, n * gate.each * far)?
+        let b = if joint { a } else { read(s.files[up.file], up.at + e * up.each, n * up.each)? }
         let skip = if joint { gate.each } else { 0 }
-        let c = read(s.fd, down.at + e * down.each, n * down.each)?
+        let c = read(s.files[down.file], down.at + e * down.each, n * down.each)?
         let (va, vb, vc) = (a.view_of(), b.view_of(), c.view_of())
         let out: Vec<u8> = Vec.filled(n * stride, 0)
         let bad = std.sync.Atomic.new(false)
@@ -737,8 +795,8 @@ needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Pr
 fn discard(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) catch { _ => return } }
 
 fn Source.close(move s: Source) needs { std.sys.Fs } {
-    let Source { fd, .. } = move s
-    std.sys.Fs.close_quiet(move fd)
+    let Source { files, .. } = move s
+    for fd in move files { std.sys.Fs.close_quiet(move fd) }
 }
 
 fn Writer.close(move w: Writer) needs { std.sys.Fs } {
@@ -768,9 +826,8 @@ needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Pr
         extra.push(move f)
     }
     let depth = c.layers + if extra.len() > 0 { extra[0].ahead } else { 0 }
-    let it = gguf.TensorIter.new(s.info)
-    while it.next(s.head) is .Some(t) {
-        let name = t.name.to_str(s.head) ?? ""
+    for name in s.names {
+        let t = s.tensors.get(name) catch { _ => continue }
         if name.ends_with("_exps.weight") || name == "token_embd.weight" || name == "per_layer_token_embd.weight" { continue }
         // Some files give every tensor four dimensions.
         if t.dims[2] != 1 || t.dims[3] != 1 { fail Problem { message: "the tensor $name isn't supported yet" } }
