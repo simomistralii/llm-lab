@@ -29,10 +29,10 @@ fn u32_at(b: [u8], i: u64) -> u32 {
 }
 
 pub fn open(m: llmlab.model.Model) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, llmlab.pack.Problem } {
-    load(m.fd, m.head.vocab)?
+    load(m.store, m.head.vocab)?
 }
 
-pub fn load(fd: std.os.Fd, v: llmlab.pack.Vocab) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, llmlab.pack.Problem } {
+pub fn load(s: llmlab.pack.Store, v: llmlab.pack.Vocab) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, llmlab.pack.Problem } {
     let rules: Rules = match v.pre {
         "gpt-2" | "" | "default" => .Gpt2,
         "llama-bpe" | "llama3" | "llama-v3" | "smaug-bpe" => .Llama3,
@@ -41,16 +41,16 @@ pub fn load(fd: std.os.Fd, v: llmlab.pack.Vocab) -> Tokenizer needs { std.sys.Fs
         "gpt-4o" | "llama4" => .O200k,
         _ => fail llmlab.pack.Problem { message: "the word rules ${v.pre} of this tokenizer aren't supported yet" },
     }
-    let kinds = llmlab.pack.read(fd, v.kinds.at, v.kinds.len)?
+    let kinds = s.read(v.kinds.at, v.kinds.len)?
     let special: Vec<u32> = []
     for i in 0..kinds.len() { if kinds.view_of()[i] == 3 || kinds.view_of()[i] == 4 { special.push(i.to_u32()) } }
     let form = v.template
     let chat: Chat = if form.contains("<|im_start|>") { .ChatMl } else if form.contains("<|start_header_id|>") { .Llama3 }
         else if form.contains("<|start|>") && form.contains("<|channel|>") { .Harmony } else { .Plain }
     let t = Tokenizer {
-        rules, whole_words: rules == .Llama3 || v.pre == "qwen4", ends: llmlab.pack.read(fd, v.ends.at, v.ends.len)?, texts: llmlab.pack.read(fd, v.texts.at, v.texts.len)?,
-        kinds: move kinds, singles: llmlab.pack.read(fd, v.singles.at, v.singles.len)?, merges: llmlab.pack.read(fd, v.merges.at, v.merges.len)?,
-        words: llmlab.pack.read(fd, v.words.at, v.words.len)?,
+        rules, whole_words: rules == .Llama3 || v.pre == "qwen4", ends: s.read(v.ends.at, v.ends.len)?, texts: s.read(v.texts.at, v.texts.len)?,
+        kinds: move kinds, singles: s.read(v.singles.at, v.singles.len)?, merges: s.read(v.merges.at, v.merges.len)?,
+        words: s.read(v.words.at, v.words.len)?,
         special: move special, bos: v.bos, eos: v.eos, eot: v.eot, add_bos: v.add_bos, chat,
     }
     if !t.sound() { fail llmlab.pack.Problem { message: "the model file is damaged: its vocabulary doesn't fit together" } }

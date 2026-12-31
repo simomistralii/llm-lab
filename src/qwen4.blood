@@ -61,12 +61,12 @@ pub struct State {
     said: Vec<f32>,
 }
 
-fn stack(mut l: llmlab.model.Loader, joint: str, a: str, b: str) -> Stack needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem } {
+fn stack(mut l: llmlab.model.Loader, joint: str, a: str, b: str) -> Stack needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
     if l.head.find(joint) is .Some(_) { return Stack { a: l.weights(joint)?, b: llmlab.model.none() } }
     Stack { a: l.weights(a)?, b: l.weights(b)? }
 }
 
-fn mixer(mut l: llmlab.model.Loader, name: str, inject: bool) -> Mixer needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem } {
+fn mixer(mut l: llmlab.model.Loader, name: str, inject: bool) -> Mixer needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
     let down = if inject { stack(mut l, "${name}_down_inject.weight", "${name}_down.weight", "${name}_inject.weight")? }
         else { Stack { a: l.weights("${name}_down.weight")?, b: llmlab.model.none() } }
     Mixer { norm: l.plain("${name}_norm.weight")?, down: move down, up: l.weights("${name}_up.weight")? }
@@ -80,7 +80,7 @@ fn by_age(x: [f32], size: u64) -> Vec<f32> {
     out
 }
 
-pub fn load(mut l: llmlab.model.Loader) -> Net needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem } {
+pub fn load(mut l: llmlab.model.Loader) -> Net needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
     let c = l.head.config.clone()
     let f = l.head.four[0].clone()
     let blocks: Vec<Block> = []
@@ -479,7 +479,7 @@ needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Probl
     // Many small reads all over the file, so several at once.
     std.tasks.par_for_chunks_mut(mut out, wide) { i, mut o =>
         try {
-            let b = llmlab.pack.read(m.fd, f.table.at + rows[i] * size, size)?
+            let b = m.store.read(f.table.at + rows[i] * size, size)?
             llmlab.repack.to_f32(f.table_kind, b.view_of(), mut o)?
         } catch { _ => bad.store(true, .Relaxed) }
     }
