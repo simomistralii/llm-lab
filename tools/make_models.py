@@ -250,5 +250,6 @@ if __name__ == "__main__":
     for name, q in (("q2_k", T.Q2_K), ("q3_k", T.Q3_K), ("q4_k", T.Q4_K), ("q5_k", T.Q5_K), ("iq4_xs", T.IQ4_XS)):
         model(p("qwen3moe-" + name), "qwen3moe", T.Q8_0, q, experts=8, used=3)
     qwen4(p("qwen4exp-f32"))
+    qwen4(p("qwen4exp-f32-ahead"), mtp=True)
     qwen4(p("qwen4exp-f16-apart"), T.F16, T.BF16, T.BF16, T.F16, merged=False)
     qwen4(p("qwen4exp-q4_k"), T.Q8_0, T.Q4_K, T.BF16, T.IQ4_NL)

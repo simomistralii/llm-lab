@@ -98,7 +98,7 @@ pub fn open(path: str) -> Model needs { std.sys.Fs, std.tasks.Tasks } fails { st
     let four: Vec<llmlab.qwen4.Net> = []
     if c.arch == "qwen4exp" {
         four.push(llmlab.qwen4.load(mut l)?)
-        for i in 0..c.layers { layers.push(Layer.routed(l.weights("blk.$i.ffn_gate_inp.weight")?)) }
+        for i in 0..l.head.depth() { layers.push(Layer.routed(l.weights("blk.$i.ffn_gate_inp.weight")?)) }
     }
     for i in 0..if four.len() > 0 { 0 } else { c.layers } {
         layers.push(Layer {
@@ -238,10 +238,10 @@ pub fn Model.session(m: Model, l: Limits, move spill: Option<std.os.Fd>) -> Sess
             fail llmlab.pack.Problem { message: "the memory for experts is too small: this model needs at least ${size * 2 / 1048576 + 1} MB" }
         }
         round = std.num.max(1, std.num.min(ROUND, all / 4))
-        slots = std.num.min(all - round * 2, c.layers * c.experts)
+        slots = std.num.min(all - round * 2, m.head.depth() * c.experts)
     }
     Session {
-        kv: move kv, cache: llmlab.cache.Cache.new(c.layers * c.experts, slots, l.half_life), spare: [], per_round: round, spill: move spill,
+        kv: move kv, cache: llmlab.cache.Cache.new(m.head.depth() * c.experts, slots, l.half_life), spare: [], per_round: round, spill: move spill,
         times: Times { attention: 0, network: 0, waiting: 0, reading: 0, output: 0 }, work: Work { act: llmlab.kern.Act.new(), tmp: [], jobs: [], parts: [] }, tracing: false, trace: [], four: if m.four.len() > 0 { [llmlab.qwen4.State.new(c, m.head.four[0])] } else { [] },
     }
 }

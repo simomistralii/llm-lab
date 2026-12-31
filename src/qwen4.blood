@@ -34,8 +34,13 @@ pub struct Block {
 
 pub struct Grams { key: llmlab.model.Weights, value: llmlab.model.Weights, norm_key: Vec<f32>, norm_query: Vec<f32>, norm_conv: Vec<f32>, conv: Vec<f32> }
 
+/// The layer that guesses the token after the next one from the next one and from what the model thought before it.
+pub struct Ahead { join: llmlab.model.Weights, own_norm: Vec<f32>, norm: Vec<f32>, last: Mixer, block: Block }
+
 pub struct Net {
     blocks: Vec<Block>,
+    /// One or none.
+    ahead: Vec<Ahead>,
     grams: Vec<Grams>,
     last: Mixer,
     /// Radians per position.
@@ -80,7 +85,7 @@ pub fn load(mut l: llmlab.model.Loader) -> Net needs { std.sys.Fs, std.tasks.Tas
     let f = l.head.four[0].clone()
     let blocks: Vec<Block> = []
     let place: u64 = 0
-    for i in 0..c.layers {
+    for i in 0..c.layers + f.ahead {
         let b = "blk.$i"
         let linear: Vec<Linear> = []
         let sparse: Vec<Sparse> = []
@@ -115,9 +120,17 @@ pub fn load(mut l: llmlab.model.Loader) -> Net needs { std.sys.Fs, std.tasks.Tas
             conv: by_age(l.plain("$b.ple_conv1d.weight")?, f.grams_conv),
         })
     }
+    let ahead: Vec<Ahead> = []
+    if f.ahead > 0 {
+        let b = "blk.${c.layers}.nextn"
+        ahead.push(Ahead {
+            join: l.weights("$b.eh_proj.weight")?, own_norm: l.plain("$b.enorm.weight")?, norm: l.plain("$b.hnorm.weight")?, last: mixer(mut l, "$b.hc_head", false)?,
+            block: blocks.pop() ?? fail llmlab.pack.Problem { message: "the model has no layers" },
+        })
+    }
     let turns: Vec<f64> = []
     for j in 0..f.rot / 2 { turns.push(std.f64.pow(c.rope_base, -2.0 * j.to_f64() / f.rot.to_f64())) }
-    Net { blocks: move blocks, grams: move grams, last: mixer(mut l, "output_hc", false)?, turns: move turns }
+    Net { blocks: move blocks, ahead: move ahead, grams: move grams, last: mixer(mut l, "output_hc", false)?, turns: move turns }
 }
 
 /// Layers that keep keys and values.

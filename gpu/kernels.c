@@ -974,3 +974,58 @@ KERNEL(say, const G float *key, const G float *value, G float *h, const G float 
         }
     }
 }
+
+KERNEL(copy, G float *y, const G float *x, u64 count) {
+    u64 i = THREAD;
+    if (i < count) y[i] = x[i];
+}
+
+// What the layer that guesses ahead starts with: for each stream of each token, the token's own vector and then the stream.
+KERNEL(join, const G float *own, const G float *streams_, G float *y, u64 n, u64 embd, u64 streams) {
+    u64 i = THREAD, row = i / (embd * 2), j = i % (embd * 2);
+    if (row >= n * streams) return;
+    y[i] = j < embd ? own[row / streams * embd + j] : streams_[row * embd + j - embd];
+}
+
+// The place of the largest of `count` numbers for each of `n` tokens, the first one if there are several. Goes in two steps: blocks
+// look at 2048 numbers each and leave their best, and then one block for each token looks at those.
+KERNEL(best, const G float *x, G float *part, G u32 *ids, u64 n, u64 count, u64 stride, u64 second) {
+    u64 groups = (count + 2047) / 2048, t = second ? BLOCK_X : BLOCK_X / groups, g = second ? 0 : BLOCK_X % groups;
+    if (t >= n) return;
+    const G float *from = x + t * stride + g * 2048;
+    if (second) from = part + t * groups * 2;
+    u64 size = second ? groups : count - g * 2048 < 2048 ? count - g * 2048 : 2048;
+    THREADS {
+        float v = -1.0e38f;
+        u32 at = 0xFFFFFFFFu;
+        for (u64 i = LANE; i < size; i += BLOCK) {
+            float a = second ? from[i * 2] : from[i];
+            if (a > v) { v = a; at = (u32)i; }
+        }
+        tmp[LANE] = v;
+        who[LANE] = at;
+    }
+    THREADS {
+        if (LANE >= 16) continue;
+        float v = tmp[LANE];
+        u32 at = who[LANE];
+        for (int k = 1; k < 16; k++) {
+            float a = tmp[LANE + k * 16];
+            u32 b = who[LANE + k * 16];
+            if (a > v || (a == v && b < at)) { v = a; at = b; }
+        }
+        few[LANE] = v;
+        counts[LANE] = at;
+    }
+    THREADS {
+        if (LANE) continue;
+        float v = few[0];
+        u32 at = counts[0];
+        for (int k = 1; k < 16; k++) if (few[k] > v || (few[k] == v && counts[k] < at)) { v = few[k]; at = counts[k]; }
+        if (second) ids[t] = unbits(part[(t * groups + at) * 2 + 1]);
+        else {
+            part[(t * groups + g) * 2] = v;
+            part[(t * groups + g) * 2 + 1] = bits((u32)(g * 2048) + at);
+        }
+    }
+}

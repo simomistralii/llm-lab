@@ -41,13 +41,14 @@ fn short(x: f64) -> str { if x == x.floor() { "${x.to_i64()}" } else { "$x" } }
 /// numbers it takes.
 struct Opt { name: str, value: bool, commands: str, gpu: Option<bool>, range: Option<(f64, f64)> }
 
-const OPTIONS: [Opt; 18] = [
+const OPTIONS: [Opt; 19] = [
     Opt { name: "-p", value: true, commands: "run", gpu: .None, range: .None },
     Opt { name: "-f", value: true, commands: "run", gpu: .None, range: .None },
     Opt { name: "-n", value: true, commands: "run", gpu: .None, range: .Some((1.0, 1000000000.0)) },
     Opt { name: "--raw", value: false, commands: "run", gpu: .None, range: .None },
     Opt { name: "--temp", value: true, commands: "run", gpu: .None, range: .Some((0.0, 100.0)) },
     Opt { name: "--seed", value: true, commands: "run", gpu: .None, range: .Some((0.0, 4294967295.0)) },
+    Opt { name: "--ahead", value: false, commands: "logits", gpu: .Some(true), range: .None },
     Opt { name: "--guess", value: true, commands: "run", gpu: .None, range: .Some((0.0, 63.0)) },
     Opt { name: "--times", value: false, commands: "run", gpu: .None, range: .None },
     Opt { name: "--warm", value: false, commands: "run", gpu: .None, range: .None },
@@ -155,13 +156,37 @@ fn spill(args: [str]) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.
     if path.is_empty() { .None } else { .Some(std.sys.Fs.open(path, .ReadWriteCreateTrunc)?) }
 }
 
+/// Whether the model itself has a layer that guesses ahead, which works on the GPU.
+fn foresees(args: [str], m: llmlab.model.Model) -> bool { has(args, "--gpu") && m.head.four.len() > 0 && m.head.four[0].ahead > 0 }
+
+/// How many tokens to guess at once.
+fn guesses(args: [str], m: llmlab.model.Model) -> u64 {
+    // On the processor, Qwen4 can't take tokens back.
+    if m.head.four.len() > 0 && !has(args, "--gpu") { return 0 }
+    number(args, "--guess", if foresees(args, m) { 3.0 } else { 0.0 }).to_u64()
+}
+
 /// The GPU with the model on it if `--gpu` asks for that, else nothing.
 fn card(args: [str], m: llmlab.model.Model) -> Vec<llmlab.gpu.Gpu>
 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, llmlab.cuda.Driver, llmlab.cuda.Unix, llmlab.cuda.Win } fails { Usage, llmlab.pack.Problem } {
     if !has(args, "--gpu") { return [] }
-    let g = llmlab.gpu.open(m, number(args, "--context", 8192.0).to_u64(), (number(args, "--gpu-ram", 0.0) * MB).to_u64())?
+    let g = llmlab.gpu.open(m, number(args, "--context", 8192.0).to_u64(), (number(args, "--gpu-ram", 0.0) * MB).to_u64(), guesses(args, m))?
     std.sys.Stdio.eprintln("${g.cuda.name}: ${g.slots.len()} of ${g.here.len()} experts on it (experimental, never checked on a real card)")
     [move g]
+}
+
+/// The scores that a pass gives, or only the best token of each if nothing else matters.
+struct Found { scores: Vec<f32>, best: Vec<u32>, size: u64 }
+
+fn Found.choose(f: Found, i: u64, heat: f32, mut r: std.rand.Rng) -> u32 {
+    if f.best.len() > 0 { f.best[i] } else { choose(f.scores[i * f.size..(i + 1) * f.size], heat, 0.05, mut r) }
+}
+
+fn find(m: llmlab.model.Model, mut g: Vec<llmlab.gpu.Gpu>, mut s: llmlab.model.Session, ids: [u32], all: bool, heat: f32) -> Found
+needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver } fails { std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
+    let f = Found { scores: [], best: [], size: m.output.rows }
+    if g.len() > 0 { g[0].run_for(m, mut s, ids, all, heat <= 0.0, mut f.scores, mut f.best)? } else { f.scores = m.run(mut s, ids, all)? }
+    f
 }
 
 fn step(m: llmlab.model.Model, mut g: Vec<llmlab.gpu.Gpu>, mut s: llmlab.model.Session, ids: [u32], all: bool) -> Vec<f32>
@@ -253,11 +278,12 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
     let asked = ids.len()
     let opened = std.perf.now_ns()
     let batch = number(args, "--batch", 512.0).to_u64()
-    let scores: Vec<f32> = []
+    let heat = number(args, "--temp", 0.0).to_f32()
+    let found = Found { scores: [], best: [], size: 0 }
     let at: u64 = 0
     while at < ids.len() {
         let end = std.num.min(ids.len(), at + batch)
-        scores = step(m, mut g, mut s, ids[at..end], false)?
+        found = find(m, mut g, mut s, ids[at..end], false, heat)?
         at = end
     }
     let read = std.perf.now_ns()
@@ -265,42 +291,45 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
     let spent = s.times
     let (waited, helped) = if g.len() > 0 { (g[0].waited, g[0].helped) } else { (0u64, 0u64) }
     let count = number(args, "-n", 256.0).to_u64()
-    let heat = number(args, "--temp", 0.0).to_f32()
     let r = std.rand.seeded(number(args, "--seed", 1.0).to_u64())
-    let most = number(args, "--guess", 0.0).to_u64()
+    let most = guesses(args, m)
+    let own = foresees(args, m)
     let held = std.bytes.Bytes.new()
     let passes: Vec<u64> = []
     let made: u64 = 0
     let guessed: u64 = 0
     let right: u64 = 0
-    let next = choose(scores, heat, 0.05, mut r)
+    let next = found.choose(0, heat, mut r)
     while made < count && !t.ends_reply(next) {
+        let start = std.perf.now_ns()
         // `next` is certain. The guesses after it are computed in the same pass, and count as far as they turn out right.
         let batch: Vec<u32> = [next]
         ids.push(next)
-        if most > 0 { batch.append_copy(guess(ids, std.num.min(most, count - made - 1))) }
+        let some = std.num.min(most, count - made - 1)
+        if some > 0 && own { batch.append_copy(llmlab.gpu4.ahead(mut g[0], m, mut s, next, some)?) }
+        else if some > 0 { batch.append_copy(guess(ids, some)) }
         made += 1
         held.push_bytes(t.text(next))
         let ready = held.len() - unfinished(held.view_of())
         std.sys.Stdio.write_out(held.view_of()[0..ready])?
         held.consume(ready)
         if made == count { break }
-        let start = std.perf.now_ns()
-        let all = step(m, mut g, mut s, batch, true)?
+        found = find(m, mut g, mut s, batch, true, heat)?
         passes.push(std.perf.now_ns() - start)
-        let size = all.len() / batch.len()
         let i: u64 = 0
-        next = choose(all[0..size], heat, 0.05, mut r)
+        next = found.choose(0, heat, mut r)
         while i + 1 < batch.len() && next == batch[i + 1] && !t.ends_reply(next) {
             i += 1
             made += 1
             ids.push(next)
             held.push_bytes(t.text(next))
-            next = choose(all[i * size..(i + 1) * size], heat, 0.05, mut r)
+            next = found.choose(i, heat, mut r)
         }
         guessed += batch.len() - 1
         right += i
-        s.kv.drop(batch.len() - 1 - i)
+        let wrong = batch.len() - 1 - i
+        s.kv.drop(wrong)
+        if g.len() > 0 && g[0].four.len() > 0 { g[0].four[0].take_back(wrong) }
     }
     std.sys.Stdio.write_out(held.view_of())?
     std.sys.Stdio.write_out("\n")?
@@ -364,7 +393,7 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
     defer a.close()
     let b = m.session(limits(args), .None)?
     defer b.close()
-    let g: Vec<llmlab.gpu.Gpu> = [llmlab.gpu.open(m, 256, (number(args, "--gpu-ram", 0.0) * MB).to_u64())?]
+    let g: Vec<llmlab.gpu.Gpu> = [llmlab.gpu.open(m, 256, (number(args, "--gpu-ram", 0.0) * MB).to_u64(), 0)?]
     std.sys.Stdio.eprintln("${g[0].cuda.name}: ${g[0].slots.len()} of ${g[0].here.len()} experts on it")
     let one = m.run(mut a, ids, true)?
     let two = g[0].run(m, mut b, ids[0..90], true)?
@@ -415,6 +444,12 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
             let g = card(args, m)?
             let batch = number(args, "--batch", 512.0).to_u64()
             let out = std.bytes.Bytes.new()
+            if has(args, "--ahead") {
+                if g.len() == 0 || !foresees(args, m) { fail Usage { message: "only a model with a layer that guesses ahead can do that, with --gpu" } }
+                for x in llmlab.gpu4.said_ahead(mut g[0], m, mut s, ids[0..std.num.min(ids.len(), llmlab.gpu.BATCH)])? { out.push_u32_le(x.to_bits()) }
+                std.sys.Stdio.write_out(out.view_of())?
+                return
+            }
             let at: u64 = 0
             let passes: Vec<u64> = []
             let began = std.perf.now_ns()

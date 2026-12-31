@@ -32,7 +32,12 @@ const LISTS: u64 = 8
 @derive(Copy) struct Scratch {
     h: u64, wide: u64, low: u64, gates: u64, both: u64, mixed: u64, learn: u64, found: u64, closed: u64,
     q: u64, index_q: u64, index_r: u64, index_k: u64, scores: u64, cells: u64, two: u64, mid: u64, more: u64, words: u64, said: u64, even: u64, turns: u64,
+    /// The streams of the layer that guesses ahead, and what it makes them from.
+    ahead: u64, own: u64, joined: u64,
 }
+
+/// The layer that guesses ahead.
+@derive(Copy) struct Ahead { join: u64, own_norm: u64, norm: u64, last: Mixer, block: Block }
 
 pub struct Four {
     blocks: Vec<Block>,
@@ -44,92 +49,118 @@ pub struct Four {
     slot: u64,
     /// Tokens before the ones that come next, for the table of word pairs.
     words: Vec<u32>,
+    /// One or none.
+    ahead: Vec<Ahead>,
+    /// The tokens of the last pass and where it began, and how many tokens the layer that guesses ahead has seen together with what
+    /// the model thought of the one before.
+    tail: Vec<u32>,
+    tail_from: u64,
+    seen: u64,
 }
 
 fn mixer(mut l: llmlab.gpu.Loader, w: llmlab.qwen4.Mixer) -> Mixer needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
     Mixer { norm: l.f32s(w.norm)?, a: l.weights(w.down.a)?, b: l.weights(w.down.b)?, up: l.weights(w.up)? }
 }
 
-pub fn load(mut l: llmlab.gpu.Loader, m: llmlab.model.Model, z: llmlab.gpu.Scratch, room: u64, slots: u64) -> Four needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
+fn block(mut l: llmlab.gpu.Loader, m: llmlab.model.Model, w: llmlab.qwen4.Block, z: llmlab.gpu.Scratch, s: Scratch, room: u64, slots: u64) -> Block needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
+    let c = m.head.config
+    let f = m.head.four[0]
+    let (e, d, id) = (c.embd, f.state, f.index_dim)
+    let mixed = (f.keys * 2 + f.values) * d
+    let what = "numbers on their way"
+    let store = c.kv_heads * room * c.head_dim * 2
+    let b = Block {
+        before: mixer(mut l, w.before)?, after: mixer(mut l, w.after)?,
+        inputs: 0, inputs2: 0, gates: 0, gates2: 0, conv: 0, bias: 0, decay: 0, norm: 0, out: 0, ring: 0, net: 0,
+        q: 0, k: 0, v: 0, o: 0, q_norm: 0, k_norm: 0, index_q: 0, index_k: 0, index_q_norm: 0, index_k_norm: 0, keys: 0, values: 0, index_ring: 0, index_keys: 0,
+        shared: l.f32s(w.shared)?, gate: l.weights(w.gate)?, up: l.weights(w.up)?, down: l.weights(w.down)?, five: 0, two: 0,
+    }
+    if w.gate.fmt == w.up.fmt {
+        b.two = l.room(what, LISTS * 2 * 32)?
+        let list: Vec<u64> = []
+        for t in 0..LISTS {
+            let (x, y) = (z.x + t * e * 4, s.two + t * f.shared_ff * 8)
+            list.append_copy([b.gate, x, y, w.gate.rows, b.up, x, y + f.shared_ff * 4, w.up.rows])
+        }
+        l.cuda.put_u64(b.two, list)?
+    }
+    for n in w.linear {
+        b.inputs = l.weights(n.inputs.a)?
+        b.inputs2 = l.weights(n.inputs.b)?
+        b.gates = l.weights(n.gates.a)?
+        b.gates2 = l.weights(n.gates.b)?
+        b.conv = l.f32s(n.conv)?
+        b.bias = l.f32s(n.bias)?
+        b.decay = l.f32s(n.decay)?
+        b.norm = l.f32s(n.norm)?
+        b.out = l.weights(n.out)?
+        b.ring = l.room("the context", RING * mixed * 4)?
+        b.net = l.room("the context", slots * f.values * d * d * 4)?
+        // Only the first slot has to be empty.
+        let empty: Vec<f32> = Vec.filled(f.values * d * d, 0.0)
+        l.cuda.put_f32(b.net, empty)?
+    }
+    for n in w.sparse {
+        b.q = l.weights(n.q)?
+        b.k = l.weights(n.k)?
+        b.v = l.weights(n.v)?
+        b.o = l.weights(n.o)?
+        b.q_norm = l.f32s(n.q_norm)?
+        b.k_norm = l.f32s(n.k_norm)?
+        b.index_q = l.weights(n.index_q)?
+        b.index_k = l.weights(n.index_k)?
+        b.index_q_norm = l.f32s(n.index_q_norm)?
+        b.index_k_norm = l.f32s(n.index_k_norm)?
+        b.keys = l.room("the context", store)?
+        b.values = l.room("the context", store)?
+        b.index_ring = l.room("the context", INDEX_RING * id * 4)?
+        b.index_keys = l.room("the context", (room / f.block + 1) * id * 4)?
+        if n.q.fmt == n.k.fmt && n.q.fmt == n.v.fmt && n.q.fmt == n.index_q.fmt && n.q.fmt == n.index_k.fmt {
+            b.five = l.room(what, LISTS * 5 * 32)?
+            let list: Vec<u64> = []
+            for t in 0..LISTS {
+                let x = z.x + t * e * 4
+                list.append_copy([b.q, x, s.q + t * n.q.rows * 4, n.q.rows, b.k, x, z.k + t * n.k.rows * 4, n.k.rows, b.v, x, z.v + t * n.v.rows * 4, n.v.rows])
+                list.append_copy([b.index_q, x, s.index_q + t * n.index_q.rows * 4, n.index_q.rows, b.index_k, x, s.index_k + t * n.index_k.rows * 4, n.index_k.rows])
+            }
+            l.cuda.put_u64(b.five, list)?
+        }
+    }
+    b
+}
+
+pub fn load(mut l: llmlab.gpu.Loader, m: llmlab.model.Model, z: llmlab.gpu.Scratch, room: u64, ahead: u64) -> Four needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
     let c = m.head.config
     let f = m.head.four[0]
     let net = m.four[0]
     if f.state != 32 && f.state != 64 && f.state != 128 { fail llmlab.pack.Problem { message: "delta nets of ${f.state} numbers aren't supported on the GPU yet" } }
     let (e, wide, d) = (c.embd, c.embd * f.streams, f.state)
+    let slots = ahead + 2
+    let guesses = if f.ahead > 0 { ahead } else { 0 }
     let mixed = (f.keys * 2 + f.values) * d
     let what = "numbers on their way"
     let id = f.index_dim
     let rows = f.low + f.streams
     let s = Scratch {
-        h: l.room(what, BATCH * wide * 4)?, wide: l.room(what, BATCH * wide * 4)?, low: l.room(what, BATCH * (rows + 8) * 4)?, gates: l.room(what, BATCH * (wide + 8) * 4)?,
+        h: l.room(what, (BATCH + 1) * wide * 4)? + wide * 4, wide: l.room(what, BATCH * wide * 4)?, low: l.room(what, BATCH * (rows + 8) * 4)?, gates: l.room(what, BATCH * (wide + 8) * 4)?,
         both: l.room(what, BATCH * (mixed + f.values * d + 8) * 4)?, mixed: l.room(what, BATCH * mixed * 4)?, learn: l.room(what, BATCH * (f.values * 2 + 8) * 4)?,
         found: l.room(what, BATCH * f.values * d * 4)?, closed: l.room(what, BATCH * f.values * d * 4)?,
         q: l.room(what, BATCH * (c.heads * c.head_dim * 2 + 8) * 4)?, index_q: l.room(what, BATCH * (f.index_heads * id + 8) * 4)?, index_r: l.room(what, BATCH * f.index_heads * id * 4)?,
         index_k: l.room(what, BATCH * (id + 8) * 4)?, scores: l.room(what, BATCH * (room / f.block + 1) * 4)?, cells: l.room(what, BATCH * lists(f) * 4)?,
         two: l.room(what, BATCH * (f.shared_ff * 2 + 8) * 4)?, mid: l.room(what, BATCH * f.shared_ff * 4)?, more: l.room(what, BATCH * (e + 8) * 4)?,
         words: l.room(what, BATCH * e * 4)?, said: l.room(what, BATCH * (e + 8) * 4)?, even: l.room(what, BATCH * wide * 4)?, turns: l.room(what, (BATCH + f.block) * f.rot * 4)?,
+        ahead: if guesses == 0 { 0 } else { l.room(what, BATCH * wide * 4)? }, own: if guesses == 0 { 0 } else { l.room(what, BATCH * e * 4)? },
+        joined: if guesses == 0 { 0 } else { l.room(what, BATCH * wide * 8)? },
     }
     let blocks: Vec<Block> = []
-    let store = c.kv_heads * room * c.head_dim * 2
-    for w in net.blocks {
-        let b = Block {
-            before: mixer(mut l, w.before)?, after: mixer(mut l, w.after)?,
-            inputs: 0, inputs2: 0, gates: 0, gates2: 0, conv: 0, bias: 0, decay: 0, norm: 0, out: 0, ring: 0, net: 0,
-            q: 0, k: 0, v: 0, o: 0, q_norm: 0, k_norm: 0, index_q: 0, index_k: 0, index_q_norm: 0, index_k_norm: 0, keys: 0, values: 0, index_ring: 0, index_keys: 0,
-            shared: l.f32s(w.shared)?, gate: l.weights(w.gate)?, up: l.weights(w.up)?, down: l.weights(w.down)?, five: 0, two: 0,
+    for w in net.blocks { blocks.push(block(mut l, m, w, z, s, room, slots)?) }
+    let nothing: Vec<f32> = Vec.filled(wide, 0.0)
+    l.cuda.put_f32(s.h - wide * 4, nothing)?
+    let more: Vec<Ahead> = []
+    if guesses > 0 {
+        for w in net.ahead {
+            more.push(Ahead { join: l.weights(w.join)?, own_norm: l.f32s(w.own_norm)?, norm: l.f32s(w.norm)?, last: mixer(mut l, w.last)?, block: block(mut l, m, w.block, z, s, room, slots)? })
         }
-        if w.gate.fmt == w.up.fmt {
-            b.two = l.room(what, LISTS * 2 * 32)?
-            let list: Vec<u64> = []
-            for t in 0..LISTS {
-                let (x, y) = (z.x + t * e * 4, s.two + t * f.shared_ff * 8)
-                list.append_copy([b.gate, x, y, w.gate.rows, b.up, x, y + f.shared_ff * 4, w.up.rows])
-            }
-            l.cuda.put_u64(b.two, list)?
-        }
-        for n in w.linear {
-            b.inputs = l.weights(n.inputs.a)?
-            b.inputs2 = l.weights(n.inputs.b)?
-            b.gates = l.weights(n.gates.a)?
-            b.gates2 = l.weights(n.gates.b)?
-            b.conv = l.f32s(n.conv)?
-            b.bias = l.f32s(n.bias)?
-            b.decay = l.f32s(n.decay)?
-            b.norm = l.f32s(n.norm)?
-            b.out = l.weights(n.out)?
-            b.ring = l.room("the context", RING * mixed * 4)?
-            b.net = l.room("the context", slots * f.values * d * d * 4)?
-            // Only the first slot has to be empty.
-            let empty: Vec<f32> = Vec.filled(f.values * d * d, 0.0)
-            l.cuda.put_f32(b.net, empty)?
-        }
-        for n in w.sparse {
-            b.q = l.weights(n.q)?
-            b.k = l.weights(n.k)?
-            b.v = l.weights(n.v)?
-            b.o = l.weights(n.o)?
-            b.q_norm = l.f32s(n.q_norm)?
-            b.k_norm = l.f32s(n.k_norm)?
-            b.index_q = l.weights(n.index_q)?
-            b.index_k = l.weights(n.index_k)?
-            b.index_q_norm = l.f32s(n.index_q_norm)?
-            b.index_k_norm = l.f32s(n.index_k_norm)?
-            b.keys = l.room("the context", store)?
-            b.values = l.room("the context", store)?
-            b.index_ring = l.room("the context", INDEX_RING * id * 4)?
-            b.index_keys = l.room("the context", (room / f.block + 1) * id * 4)?
-            if n.q.fmt == n.k.fmt && n.q.fmt == n.v.fmt && n.q.fmt == n.index_q.fmt && n.q.fmt == n.index_k.fmt {
-                b.five = l.room(what, LISTS * 5 * 32)?
-                let list: Vec<u64> = []
-                for t in 0..LISTS {
-                    let x = z.x + t * e * 4
-                    list.append_copy([b.q, x, s.q + t * n.q.rows * 4, n.q.rows, b.k, x, z.k + t * n.k.rows * 4, n.k.rows, b.v, x, z.v + t * n.v.rows * 4, n.v.rows])
-                    list.append_copy([b.index_q, x, s.index_q + t * n.index_q.rows * 4, n.index_q.rows, b.index_k, x, s.index_k + t * n.index_k.rows * 4, n.index_k.rows])
-                }
-                l.cuda.put_u64(b.five, list)?
-            }
-        }
-        blocks.push(b)
     }
     let grams: Vec<Grams> = []
     for w in net.grams {
@@ -138,7 +169,7 @@ pub fn load(mut l: llmlab.gpu.Loader, m: llmlab.model.Model, z: llmlab.gpu.Scrat
             conv: l.f32s(w.conv)?, ring: l.room("the context", said_ring(f) * wide * 4)?,
         })
     }
-    Four { blocks: move blocks, grams: move grams, last: mixer(mut l, net.last)?, s, slots, slot: 0, words: [] }
+    Four { blocks: move blocks, grams: move grams, last: mixer(mut l, net.last)?, s, slots, slot: 0, words: [], ahead: move more, tail: [], tail_from: 0, seen: 0 }
 }
 
 fn said_ring(f: llmlab.pack.Four) -> u64 { (f.grams_conv - 1) * f.grams + RING }
@@ -146,13 +177,13 @@ fn said_ring(f: llmlab.pack.Four) -> u64 { (f.grams_conv - 1) * f.grams + RING }
 /// The most tokens that a token looks at, in whole spans.
 fn lists(f: llmlab.pack.Four) -> u64 { (f.budget + f.block + llmlab.gpu.SPAN - 1) / llmlab.gpu.SPAN * llmlab.gpu.SPAN }
 
-/// Tokens that `take_back` can take back: as many as the smallest ring and the slots allow.
-pub fn Four.regret(g: Four) -> u64 { std.num.min(g.slots - 1, 8) }
-
-/// Forgets the last `n` of the `made` tokens of the last pass, which must have fewer than `slots`.
+/// Forgets the last `n` tokens, all of which were in the last pass. That must have had fewer tokens than there are slots.
 pub fn Four.take_back(mut g: Four, n: u64) {
+    if n == 0 { return }
     g.slot = (g.slot + g.slots - n) % g.slots
+    g.tail.truncate(g.tail.len() - n)
     g.words.truncate(g.words.len() - n)
+    g.seen = std.num.min(g.seen, g.tail_from + g.tail.len())
 }
 
 /// Mixes the streams into z.x, and leaves how much each gets back at the end of the rows in `low`.
@@ -170,7 +201,7 @@ fn mix(g: llmlab.gpu.Gpu, m: llmlab.model.Model, w: llmlab.qwen4.Mixer, at: Mixe
     g.cuda.start("take", n * c.embd, 1, [s.wide, s.gates, g.s.x, n, c.embd, f.streams])?
 }
 
-fn net(g: llmlab.gpu.Gpu, m: llmlab.model.Model, w: llmlab.qwen4.Linear, b: Block, first: u64, n: u64) needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
+fn net(g: llmlab.gpu.Gpu, m: llmlab.model.Model, w: llmlab.qwen4.Linear, b: Block, h: u64, first: u64, n: u64) needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
     let c = m.head.config
     let f = m.head.four[0]
     let q = g.four[0]
@@ -187,10 +218,10 @@ fn net(g: llmlab.gpu.Gpu, m: llmlab.model.Model, w: llmlab.qwen4.Linear, b: Bloc
     if !fits { g.cuda.start("save", std.num.min(n, RING) * mixed, 1, [s.both, b.ring, first, n, mixed, stride, RING])? }
     g.cuda.start("learn", f.values * d, 1, [s.mixed, s.learn, b.net, b.bias, b.decay, s.found, n, f.keys, f.values, d, q.slots, q.slot, eps])?
     g.cuda.start("close", n * f.values * d, 1, [s.found, b.norm, s.both + mixed * 4, s.closed, n, f.values, d, stride, eps])?
-    g.mul(w.out, b.out, s.closed, s.h, n, c.embd * f.streams, .Give { give: s.low + f.low * 4, streams: f.streams, stride: f.low + f.streams })?
+    g.mul(w.out, b.out, s.closed, h, n, c.embd * f.streams, .Give { give: s.low + f.low * 4, streams: f.streams, stride: f.low + f.streams })?
 }
 
-fn attend(g: llmlab.gpu.Gpu, m: llmlab.model.Model, w: llmlab.qwen4.Sparse, b: Block, first: u64, n: u64) needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
+fn attend(g: llmlab.gpu.Gpu, m: llmlab.model.Model, w: llmlab.qwen4.Sparse, b: Block, h: u64, first: u64, n: u64) needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
     let c = m.head.config
     let f = m.head.four[0]
     let s = g.four[0].s
@@ -217,7 +248,39 @@ fn attend(g: llmlab.gpu.Gpu, m: llmlab.model.Model, w: llmlab.qwen4.Sparse, b: B
     let all = std.num.min(lists(f), (first + n + llmlab.gpu.SPAN - 1) / llmlab.gpu.SPAN * llmlab.gpu.SPAN)
     g.cuda.start("choose", n * 256, 1, [s.scores, s.cells, first, n, f.block, f.budget, blocks, all])?
     g.look(m, z.q2, b.keys, b.values, 0, s.cells, s.q + d * 4, first, n, all, 0)?
-    g.mul(w.o, b.o, z.out, s.h, n, c.embd * f.streams, .Give { give: s.low + f.low * 4, streams: f.streams, stride: f.low + f.streams })?
+    g.mul(w.o, b.o, z.out, h, n, c.embd * f.streams, .Give { give: s.low + f.low * 4, streams: f.streams, stride: f.low + f.streams })?
+}
+
+/// A layer, on the streams at `h`.
+fn layer(mut g: llmlab.gpu.Gpu, m: llmlab.model.Model, mut s: llmlab.model.Session, l: u64, w: llmlab.qwen4.Block, b: Block, h: u64, first: u64, n: u64)
+needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
+    let e = m.head.config.embd
+    let f = m.head.four[0]
+    let z = g.s
+    let q = g.four[0].s
+    mix(g, m, w.before, b.before, h, n)?
+    if w.linear.len() > 0 { net(g, m, w.linear[0], b, h, first, n)? } else { attend(g, m, w.sparse[0], b, h, first, n)? }
+    mix(g, m, w.after, b.after, h, n)?
+    if n <= LISTS && b.two != 0 { g.many(w.gate.fmt, b.two, w.gate.rows, e, n * 2)? }
+    else {
+        g.mul(w.gate, b.gate, z.x, q.two, n, f.shared_ff * 2, .Store)?
+        g.mul(w.up, b.up, z.x, q.two + f.shared_ff * 4, n, f.shared_ff * 2, .Store)?
+    }
+    g.cuda.start("shared_gate", n * ((f.shared_ff + 255) / 256) * 256, 1, [q.two, z.x, b.shared, q.mid, n, f.shared_ff, e])?
+    g.mul(w.down, b.down, q.mid, q.more, n, e, .Store)?
+    g.mixture(m, mut s, l, n, llmlab.gpu.Target { h, more: q.more, give: q.low + f.low * 4, streams: f.streams, stride: f.low + f.streams })?
+}
+
+/// Sends the turns of the positions from `first` on, and those of the tokens before them that a block may begin with.
+fn turn(g: llmlab.gpu.Gpu, m: llmlab.model.Model, first: u64, n: u64) needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
+    let f = m.head.four[0]
+    let turns = m.four[0].turns
+    let before = f.block - 1
+    let cs: Vec<f32> = Vec.filled(before * f.rot, 0.0)
+    if first >= before { cs = llmlab.model.angles(turns, first - before, before, 1.0) }
+    else if first > 0 { cs.truncate((before - first) * f.rot); cs.append_copy(llmlab.model.angles(turns, 0, first, 1.0)) }
+    cs.append_copy(llmlab.model.angles(turns, first, n, 1.0))
+    g.cuda.put_f32(g.four[0].s.turns, cs)?
 }
 
 /// One pass over at most `BATCH` tokens. Leaves the vector for the output matrix of each in z.x.
@@ -228,28 +291,27 @@ needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver } fails { std.sys.IoErro
     let net_ = m.four[0]
     let n = tokens.len()
     let (e, wide, eps) = (c.embd, c.embd * f.streams, c.rms_eps.to_bits())
-    let z = g.s
     let q = g.four[0].s
+    if g.four[0].ahead.len() > 0 && first > 0 {
+        // The layer that guesses ahead needs what the last pass left, which is about to go. Its last vector stays before the new ones.
+        if g.four[0].seen < first { let _ = follow(mut g, m, mut s, [])? }
+        g.cuda.start("copy", wide, 1, [q.h - wide * 4, q.h + (first - g.four[0].tail_from - 1) * wide * 4, wide])?
+    }
     let one = m.embed(tokens)?
     let h: Vec<f32> = Vec.with_capacity(n * wide)
     for t in 0..n { for _ in 0..f.streams { h.append_copy(one[t * e..(t + 1) * e].to_vec()) } }
     g.cuda.put_f32(q.h, h)?
-    let before = f.block - 1
-    let cs: Vec<f32> = Vec.filled(before * f.rot, 0.0)
-    if first >= before { cs = llmlab.model.angles(net_.turns, first - before, before, 1.0) }
-    else if first > 0 { cs.truncate((before - first) * f.rot); cs.append_copy(llmlab.model.angles(net_.turns, 0, first, 1.0)) }
-    cs.append_copy(llmlab.model.angles(net_.turns, first, n, 1.0))
-    g.cuda.put_f32(q.turns, cs)?
-    let words = g.four[0].words.clone()
-    if g.four[0].grams.len() > 0 { g.cuda.put_f32(q.words, llmlab.qwen4.lookup(m, mut words, tokens)?)? }
+    turn(g, m, first, n)?
+    if g.four[0].grams.len() > 0 {
+        let words = g.four[0].words.clone()
+        g.cuda.put_f32(q.words, llmlab.qwen4.lookup(m, mut words, tokens)?)?
+    }
     for l in 0..c.layers {
-        let w = net_.blocks[l]
-        let b = g.four[0].blocks[l]
         if l == f.grams_layer {
             let p = net_.grams[0]
             let at = g.four[0].grams[0]
             let (ring, gap) = (said_ring(f), f.grams)
-            // These products want vectors of their own: the second one goes where the streams' norms are otherwise.
+            // The first product goes where the gates of the mixers are otherwise.
             g.mul(p.key, at.key, q.words, q.gates, n, wide, .Store)?
             g.mul(p.value, at.value, q.words, q.said, n, e, .Store)?
             g.cuda.start("say", n * f.streams * 256, 1, [q.gates, q.said, q.h, at.norm_key, at.norm_query, at.norm_conv, q.even, n, e, f.streams, eps])?
@@ -257,20 +319,96 @@ needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver } fails { std.sys.IoErro
             g.cuda.start("conv", n * wide, 1, [q.even, at.conv, at.ring, q.h, first, n, wide, wide, f.grams_conv, gap, ring, if fits { 1 } else { 0 }, 1])?
             if !fits { g.cuda.start("save", std.num.min(n, ring) * wide, 1, [q.even, at.ring, first, n, wide, wide, ring])? }
         }
-        mix(g, m, w.before, b.before, q.h, n)?
-        if w.linear.len() > 0 { net(g, m, w.linear[0], b, first, n)? } else { attend(g, m, w.sparse[0], b, first, n)? }
-        mix(g, m, w.after, b.after, q.h, n)?
-        if n <= LISTS && b.two != 0 { g.many(w.gate.fmt, b.two, w.gate.rows, e, n * 2)? }
-        else {
-            g.mul(w.gate, b.gate, z.x, q.two, n, f.shared_ff * 2, .Store)?
-            g.mul(w.up, b.up, z.x, q.two + f.shared_ff * 4, n, f.shared_ff * 2, .Store)?
-        }
-        g.cuda.start("shared_gate", n * ((f.shared_ff + 255) / 256) * 256, 1, [q.two, z.x, b.shared, q.mid, n, f.shared_ff, e])?
-        g.mul(w.down, b.down, q.mid, q.more, n, e, .Store)?
-        g.mixture(m, mut s, l, n, llmlab.gpu.Target { h: q.h, more: q.more, give: q.low + f.low * 4, streams: f.streams, stride: f.low + f.streams })?
+        let b = g.four[0].blocks[l]
+        layer(mut g, m, mut s, l, net_.blocks[l], b, q.h, first, n)?
     }
     mix(g, m, net_.last, g.four[0].last, q.h, n)?
     let slots = g.four[0].slots
     g.four[0].slot = (g.four[0].slot + if n < slots { n } else { 1 }) % slots
-    g.four[0].words = move words
+    g.four[0].tail = tokens.to_vec()
+    g.four[0].tail_from = first
+    // Enough words to take back all but the first token of this pass and still know those before it.
+    g.four[0].words.append_copy(tokens.to_vec())
+    let have = g.four[0].words.len()
+    let keep = f.grams + slots
+    if have > keep { g.four[0].words = g.four[0].words[have - keep..have].to_vec() }
+}
+
+/// One pass of the layer that guesses ahead. Token `t` meets row `t` of the streams at `from`, those that the token before it left.
+pub fn guess(mut g: llmlab.gpu.Gpu, m: llmlab.model.Model, mut s: llmlab.model.Session, tokens: [u32], first: u64, from: u64)
+needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver } fails { std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
+    let c = m.head.config
+    let f = m.head.four[0]
+    let w = m.four[0].ahead[0]
+    let at = g.four[0].ahead[0]
+    let q = g.four[0].s
+    let n = tokens.len()
+    let (e, wide, eps) = (c.embd, c.embd * f.streams, c.rms_eps.to_bits())
+    g.cuda.put_f32(q.words, m.embed(tokens)?)?
+    turn(g, m, first, n)?
+    g.cuda.start("norm", n * 256, 1, [q.words, at.own_norm, q.own, n, e, 1, eps])?
+    g.cuda.start("norm", n * 256, 1, [from, at.norm, q.wide, n, wide, 1, eps])?
+    g.cuda.start("join", n * wide * 2, 1, [q.own, q.wide, q.joined, n, e, f.streams])?
+    g.mul(w.join, at.join, q.joined, q.ahead, n * f.streams, e, .Store)?
+    layer(mut g, m, mut s, c.layers, w.block, at.block, q.ahead, first, n)?
+}
+
+/// Lets the layer that guesses ahead see the tokens that it hasn't seen yet, and `next`, which comes after them. The result is how
+/// many of them the last pass had.
+fn follow(mut g: llmlab.gpu.Gpu, m: llmlab.model.Model, mut s: llmlab.model.Session, next: [u32]) -> u64
+needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver } fails { std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
+    let q = g.four[0].s
+    let size = m.head.config.embd * m.head.four[0].streams * 4
+    let from = g.four[0].seen - g.four[0].tail_from
+    let tokens = g.four[0].tail[from..g.four[0].tail.len()].to_vec()
+    tokens.append_copy(next.to_vec())
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < tokens.len() {
+        n = std.num.min(BATCH, tokens.len() - at)
+        let first = g.four[0].seen
+        // The streams of the token before the last pass are in the row before its first one.
+        guess(mut g, m, mut s, tokens[at..at + n], first, q.h + (from + at) * size - size)?
+        g.four[0].seen += n
+        at += n
+    }
+    n
+}
+
+/// Leaves in z.x the vectors for the output matrix of rows `row..row + n` of the layer that guesses ahead.
+fn head(g: llmlab.gpu.Gpu, m: llmlab.model.Model, row: u64, n: u64) needs { llmlab.cuda.Driver } fails { llmlab.pack.Problem } {
+    let size = m.head.config.embd * m.head.four[0].streams * 4
+    mix(g, m, m.four[0].ahead[0].last, g.four[0].ahead[0].last, g.four[0].s.ahead + row * size, n)?
+}
+
+/// Up to `count` tokens that may follow `next`, which comes after what the context holds.
+pub fn ahead(mut g: llmlab.gpu.Gpu, m: llmlab.model.Model, mut s: llmlab.model.Session, next: u32, count: u64) -> Vec<u32>
+needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver } fails { std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
+    let out: Vec<u32> = []
+    if g.four.len() == 0 || g.four[0].ahead.len() == 0 { return out }
+    let from = g.four[0].s.ahead
+    let size = m.head.config.embd * m.head.four[0].streams * 4
+    let first = s.kv.len
+    let row: u64 = 0
+    let nothing: Vec<f32> = []
+    for i in 0..std.num.min(count, g.four[0].slots - 2) {
+        if first + i + 1 >= g.room { break }
+        if i == 0 { row = follow(mut g, m, mut s, [next])? - 1 }
+        else { guess(mut g, m, mut s, [out[i - 1]], first + i, from + row * size)?; row = 0 }
+        head(g, m, row, 1)?
+        g.scores(m, 1, false, true, mut nothing, mut out)?
+    }
+    out
+}
+
+/// What the layer that guesses ahead says after each of `tokens`, which are the first ones: to compare it with other programs.
+pub fn said_ahead(mut g: llmlab.gpu.Gpu, m: llmlab.model.Model, mut s: llmlab.model.Session, tokens: [u32]) -> Vec<f32>
+needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver } fails { std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
+    let out: Vec<f32> = []
+    let nobody: Vec<u32> = []
+    pass(mut g, m, mut s, tokens, 0)?
+    let n = follow(mut g, m, mut s, [])?
+    head(g, m, 0, n)?
+    g.scores(m, n, true, false, mut out, mut nobody)?
+    out
 }

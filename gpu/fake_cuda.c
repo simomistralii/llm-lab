@@ -116,6 +116,10 @@ static void run_choose(void **a) { choose(P(0), P(1), N(2), N(3), N(4), N(5), N(
 static void run_shared_gate(void **a) { shared_gate(P(0), P(1), P(2), P(3), N(4), N(5), N(6)); }
 static void run_say(void **a) { say(P(0), P(1), P(2), P(3), P(4), P(5), P(6), N(7), N(8), N(9), F(10)); }
 
+static void run_copy(void **a) { copy(P(0), P(1), N(2)); }
+static void run_join(void **a) { join(P(0), P(1), P(2), N(3), N(4), N(5)); }
+static void run_best(void **a) { best(P(0), P(1), P(2), N(3), N(4), N(5), N(6)); }
+
 // Kernels with parts go through the threads of a block themselves.
 #define K(name) { #name, run_##name, 0 }
 #define W(name) { #name, run_##name, 1 }
@@ -124,6 +128,7 @@ static Kernel kernels[] = {
     W(mul_full), W(mul_nib), W(mul_knib), W(mul_mx), W(mul_byte), W(mul_half), W(mul_five), W(mul_three), W(mul_two), W(mul_short), W(mul_brain), W(mul_curve), W(mul_bent),
     K(add), W(norm), K(short_norm), K(turn), K(keep), K(match), K(mix), K(blend), W(pick), K(gate), K(gather),
     K(take), K(conv), K(save), K(learn), K(close), K(ready), K(keep_ready), W(pool), K(score), W(choose), W(shared_gate), W(say),
+    K(copy), K(join), W(best),
 };
 
 EXPORT R cuModuleGetFunction(void **f, void *m, const char *name) {
