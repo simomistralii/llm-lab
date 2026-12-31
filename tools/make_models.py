@@ -130,8 +130,10 @@ def model(path, arch, quant, expert_quant=None, embd=256, ff=512, heads=4, kv=2,
     w.close()
 
 
-def qwen4(path, quant=T.F32, expert=T.F32, thin=T.F32, table=T.F32, merged=True, layers=8, seed=5, n=512, embd=256, budget=32, mtp=False):
-    """A small model of the qwen4exp kind: gated delta nets, sparse attention, several residual streams, and a table of word pairs."""
+def qwen4(path, quant=T.F32, expert=T.F32, thin=T.F32, table=T.F32, merged=True, layers=8, seed=5, n=512, embd=256, budget=32, mtp=False, calm=0.0):
+    """A small model of the qwen4exp kind: gated delta nets, sparse attention, several residual streams, and a table of word pairs.
+
+    With `calm`, layers change little and the layer that guesses ahead starts like the model does, so that many of its guesses are right."""
     rng = np.random.default_rng(seed)
     arch = "qwen4exp"
     w = gguf.GGUFWriter(path, arch)
@@ -161,9 +163,20 @@ def qwen4(path, quant=T.F32, expert=T.F32, thin=T.F32, table=T.F32, merged=True,
 
     def add(name, shape, q=quant, scale=1.0):
         x = (rng.standard_normal(shape) * scale / np.sqrt(shape[-1])).astype(np.float32)
+        if calm and any(k in name for k in ("ssm_out", "attn_output", "ffn_down_", "ple_value")):
+            x *= calm
+        if name in kept:
+            x = kept[name]
+        if calm and ("hc_down" in name and "blk" not in name or "hc_up" in name and "blk" not in name):
+            kept[f"blk.{layers}.nextn." + name.replace("output_hc", "hc_head")] = x
+        if calm and "eh_proj" in name:
+            x = np.concatenate([np.eye(embd), 0.1 * rng.standard_normal((embd, embd)) / 16], 1).astype(np.float32)
         w.add_tensor(name, x if q == T.F32 else quantize(x, q), raw_dtype=q)
 
+    kept = {}
+
     def one(name, k, by=0.1):
+        by = by * calm if calm else by
         w.add_tensor(name, (1 + by * rng.standard_normal(k)).astype(np.float32))
 
     def both(a, b, joint, rows_a, rows_b, cols, scale=1.0):
@@ -251,5 +264,6 @@ if __name__ == "__main__":
         model(p("qwen3moe-" + name), "qwen3moe", T.Q8_0, q, experts=8, used=3)
     qwen4(p("qwen4exp-f32"))
     qwen4(p("qwen4exp-f32-ahead"), mtp=True)
+    qwen4(p("qwen4exp-f32-calm"), mtp=True, calm=0.3)
     qwen4(p("qwen4exp-f16-apart"), T.F16, T.BF16, T.BF16, T.F16, merged=False)
     qwen4(p("qwen4exp-q4_k"), T.Q8_0, T.Q4_K, T.BF16, T.IQ4_NL)
