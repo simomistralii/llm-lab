@@ -15,7 +15,7 @@ for name, f in r.fields.items():
         continue
     kind = f.types[0]
     if kind == gguf.GGUFValueType.ARRAY:
-        w.add_array(name, f.contents())
+        w.add_key_value(name, f.contents(), kind, sub_type=f.types[-1])
     else:
         w.add_key_value(name, f.contents(), kind)
 for t in r.tensors:

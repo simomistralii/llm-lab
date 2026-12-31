@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Compares what the GPU part computes with llama.cpp, on the models of make_models.py and with a pretended GPU (gpu/fake_cuda.c).
+"""Compares what the GPU part computes with llama.cpp, as compare.py does for the processor, on the models of make_models.py and with a pretended GPU (gpu/fake_cuda.c).
 
 Also checks that a model runs the same from its GGUF file, from several files and from a packed one, and that guesses don't change a reply.
 
-usage: LD_LIBRARY_PATH=folder of the pretended GPU python3 tools/compare_gpu.py LLM_LAB REF_LOGITS REF_AHEAD MODEL_DIR
+usage: LD_LIBRARY_PATH=folder of the pretended GPU PYTHONPATH=llama.cpp/gguf-py python3 tools/compare_gpu.py LLM_LAB REF_LOGITS REF_AHEAD MODEL_DIR
 """
 import glob, os, subprocess, sys
 import numpy as np
+from compare import distance, exact_twin, fine
 
 lab, ref, ref_ahead, folder = sys.argv[1:5]
 rng = np.random.default_rng(11)
@@ -22,34 +23,28 @@ def out(*command, env=None):
     return r.stdout
 
 
-def judge(what, fine):
+def judge(what, right):
     global bad
-    bad += not fine
-    print(what + ("" if fine else "  WRONG"))
+    bad += not right
+    print(what + ("" if right else "  WRONG"))
 
 
 def scores(raw):
     return np.frombuffer(raw, np.float32).reshape(N, -1)
 
 
-def error(got, want):
-    return float(np.sqrt(((got - want) ** 2).mean() / want.var()))
-
-
 for path in sorted(glob.glob(os.path.join(folder, "*.gguf"))):
     name, packed = os.path.basename(path)[:-5], path[:-5] + ".llm"
     if not os.path.exists(packed):
         continue
-    want = scores(out(ref, path, ids, "one"))
-    exact = ("f32" in name or "f16" in name) and "apart" not in name
-    line = name.ljust(20)
-    fine = True
+    want = scores(out(ref, exact_twin(path), ids, "one"))
+    line = name.ljust(26)
+    good = True
     for how, more, env in (("alone", ["--batch", "1"], {}), ("together", [], {}), ("other order", [], {"FAKE_CUDA_BACKWARD": "1"})):
-        got = scores(out(lab, "logits", packed, "--tokens", ids, "--gpu", "--context", "1024", *more, env=env))
-        err, same = error(got, want), (got.argmax(1) == want.argmax(1)).mean()
+        err, same = distance(scores(out(lab, "logits", packed, "--tokens", ids, "--gpu", "--context", "1024", *more, env=env)), want)
         line += f"  {how}: error {err:.1e}, same best token {same:.0%}"
-        fine = fine and err <= (2e-3 if exact else 8e-2) and same >= (1 if exact else 0.85 if "iq" in name else 0.9)
-    judge(line, fine)
+        good = good and fine(err, same)
+    judge(line, good)
     for where in ([], ["--gpu", "--context", "1024"]):
         args = ["--tokens", ids, *where]
         judge(f"  from the GGUF file{' on the GPU' if where else ''}", out(lab, "logits", path, *args) == out(lab, "logits", packed, *args))
@@ -57,7 +52,7 @@ for path in sorted(glob.glob(os.path.join(folder, "*.gguf"))):
 for path in sorted(glob.glob(os.path.join(folder, "qwen4exp-*-ahead.gguf")) + glob.glob(os.path.join(folder, "qwen4exp-*-calm.gguf"))):
     want = scores(out(ref_ahead, path, ids))
     got = scores(out(lab, "logits", path, "--tokens", ids, "--gpu", "--ahead", "--context", "1024"))
-    judge(f"{os.path.basename(path)}: the layer that guesses ahead has error {error(got, want):.1e}", error(got, want) < 2e-3)
+    judge(f"{os.path.basename(path)}: the layer that guesses ahead has error {distance(got, want)[0]:.1e}", distance(got, want)[0] < 2e-3)
     for heat in ("0", "0.7"):
         said = {out(lab, "run", path, "--raw", "-p", "hello there", "-n", "200", "--temp", heat, "--gpu", "--context", "1024", "--guess", str(g)) for g in (0, 1, 3, 7)}
         judge(f"  0, 1, 3 and 7 guesses give {len(said)} text at --temp {heat}", len(said) == 1)

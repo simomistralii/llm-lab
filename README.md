@@ -172,11 +172,11 @@ Files such as Q4_K_M mix these formats, and work. IQ3 and IQ2 weights are taken 
 
 [Continuous integration](.github/workflows/ci.yml) does all of this on Linux for every change, and builds and runs the program on Windows:
 
-- **Against llama.cpp**, at a fixed version (`tools/against_llama.sh`). The scores of 24 small models: with F32 and F16 they differ by less than 0.1%, and the best token is always the same. With 2 to 8 bits they differ by 1 to 7%, because llama.cpp rounds vectors to 8 bits where this engine keeps 16, and the best token is the same for 86 to 100%. The weights of these models are random, which makes such differences larger. More than 18,000 texts are split into exactly the same tokens.
+- **Against llama.cpp**, at a fixed version (`tools/against_llama.sh`). The scores of 24 small models, one for each architecture and weight format. llama.cpp's own processor code rounds vectors to 8 bits, so the reference is what it computes from the same weights as F32. This engine's scores are 0.01 to 0.08% off that, and its most likely token is the same for 99 to 100%. llama.cpp's processor code is 1 to 4% off for weights of 2 to 8 bits, with the same token for 90 to 100%. More than 18,000 texts are split into exactly the same tokens.
 - **Damaged files** (`tools/fuzz.py`): hundreds of GGUF and packed files that were cut off or changed have to give a message or a reply, never a crash.
 - **Little memory** gives the same bytes as a lot of it (`tools/check_limits.py`).
 - **Kernels, cache and context** against slow and simple versions (`blood test --engine native`).
-- **The GPU's programs** on a pretended card: `gpu/fake_cuda.c` stands in for NVIDIA's driver and runs them on the processor. Their scores are compared with llama.cpp's too, in any order of the threads (`tools/compare_gpu.py`), and with exact arithmetic (`tools/widen.py` makes the exact model). This says nothing about a real card's speed.
+- **The GPU's programs** on a pretended card: `gpu/fake_cuda.c` stands in for NVIDIA's driver and runs them on the processor. Their scores are 0.02% off the same reference or less, in any order of the threads (`tools/compare_gpu.py`). This says nothing about a real card's speed.
 
 To compare the speed with llama.cpp on your computer:
 
