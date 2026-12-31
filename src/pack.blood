@@ -36,6 +36,8 @@ pub struct Config {
     rope_orig: u64,
     /// Linear scaling of positions: 1 without it.
     rope_linear: f64,
+    /// How much slower each pair of numbers in a head turns, as Llama 3.1 and later have it. Empty without.
+    @std.Json(default: true) rope_factors: Vec<f64>,
     /// Layers whose tokens see only the last `window` tokens: all but every `window_every`th. 0 without a window.
     window: u64,
     window_every: u64,
@@ -130,7 +132,7 @@ pub fn Header.empty() -> Header {
     let p = Piece { at: 0, len: 0 }
     Header {
         config: Config { arch: "", layers: 0, embd: 0, heads: 0, kv_heads: 0, head_dim: 0, ff: 0, vocab: 0, experts: 0, experts_used: 0, expert_ff: 0,
-            rms_eps: 0.0, rope_base: 0.0, yarn: 0.0, yarn_size: 1.0, rope_orig: 0, rope_linear: 1.0, window: 0, window_every: 2, train_ctx: 0, name: "" },
+            rms_eps: 0.0, rope_base: 0.0, yarn: 0.0, yarn_size: 1.0, rope_orig: 0, rope_linear: 1.0, rope_factors: [], window: 0, window_every: 2, train_ctx: 0, name: "" },
         vocab: Vocab { pre: "", bos: -1, eos: -1, eot: -1, add_bos: false, template: "", ends: p, texts: p, kinds: p, singles: p, merges: p, words: p },
         matrices: [], experts: [], embd_kind: 0, embd: p, four: [],
     }
@@ -170,6 +172,8 @@ pub fn Config.check(c: Config) fails { Problem } {
     if c.experts > 0 && (c.expert_ff == 0 || c.expert_ff % 8 != 0) { fail bad("experts of ${c.expert_ff} rows") }
     if c.window_every == 0 || c.rope_orig == 0 { fail bad("the context settings") }
     for x in [c.rms_eps, c.rope_base, c.yarn, c.yarn_size, c.rope_linear] { if !(x.abs() < 1.0e15) { fail bad("a setting that isn't a number") } }
+    if c.rope_factors.len() > 0 && c.rope_factors.len() != c.head_dim / 2 { fail bad("${c.rope_factors.len()} position factors") }
+    for x in c.rope_factors { if !(x > 0.000001 && x < 1.0e9) { fail bad("a position factor") } }
     if c.rms_eps < 0.0 || c.rope_base <= 1.0 || c.yarn < 0.0 || c.yarn_size <= 0.0 || c.rope_linear <= 0.0 { fail bad("the settings of positions or norms") }
 }
 
@@ -618,7 +622,6 @@ fn config(s: Source) -> Config fails { Problem } {
     let scaling = s.text("$a.rope.scaling.type")
     let factor = (gguf.get_f32(s.head, "$a.rope.scaling.factor") ?? 1.0).to_f64()
     if scaling != "" && scaling != "none" && scaling != "yarn" && scaling != "linear" { fail Problem { message: "RoPE scaling $scaling isn't supported yet" } }
-    if s.tensors.contains("rope_freqs.weight") { fail Problem { message: "RoPE factors (Llama 3.1 and newer) aren't supported yet" } }
     let experts = s.u64_or("$a.expert_count", 0)
     if experts > 0 && a != "qwen3moe" && a != "qwen4exp" && a != "gpt-oss" { fail Problem { message: "a mixture of experts in $a isn't supported yet" } }
     let ff = s.u64_or("$a.feed_forward_length", 0)
@@ -640,7 +643,7 @@ fn config(s: Source) -> Config fails { Problem } {
             (1.0 + 0.1 * factor.ln()) * (gguf.get_f32(s.head, "$a.rope.scaling.attn_factor") ?? 1.0).to_f64()
         } else { 1.0 },
         rope_orig: s.u64_or("$a.rope.scaling.original_context_length", train),
-        rope_linear: if scaling == "linear" { factor } else { 1.0 },
+        rope_linear: if scaling == "linear" { factor } else { 1.0 }, rope_factors: [],
         window: if a == "gpt-oss" { s.u64_or("$a.attention.sliding_window", 0) } else { 0 },
         window_every: 2, train_ctx: train, name: s.text("general.name"), arch: move a,
     }
@@ -991,6 +994,14 @@ needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Pr
 fn describe(s: Source, mut w: Writer) -> Header
 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Problem, llmlab.repack.Unsupported } {
     let c = config(s)?
+    if s.tensors.lookup("rope_freqs.weight") is .Some(t) {
+        let n = t.dims[0] * t.dims[1]
+        if n > 65536 { fail bad("$n position factors") }
+        let raw = s.read(t, 0, t.len)?
+        let v: Vec<f32> = Vec.filled(n, 0.0)
+        llmlab.repack.to_f32(t.elem_type, raw.view_of(), mut v)?
+        for x in v { c.rope_factors.push(x.to_f64()) }
+    }
     c.check()?
     let v = vocab(s, mut w)?
     let list: Vec<Matrix> = []

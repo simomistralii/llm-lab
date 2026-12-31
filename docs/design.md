@@ -103,7 +103,7 @@ With 32 GB of RAM, 100 tokens per second with a 120B model is out of reach: 2.5%
 
 - **A run on a real GPU**, and the tuning that follows from it.
 - Real models. Hugging Face couldn't be reached from there, so all comparisons use small models with random weights and one small model trained for this repository.
-- The IQ formats with 3 bits or fewer, the longer positions of Llama 3.1, and architectures other than those in the README.
+- Kernels that read IQ2 and IQ3 weights from their tables, which would need less memory and fewer reads. Architectures other than those in the README.
 - A kernel for AVX-VNNI. It needs an exact 8-bit multiply-add, which Blood 0.0.28 only has for AVX-512, and a way to choose kernels while the program runs, which Blood doesn't have. Until then the build decides: AVX2 by default, or any x86-64 processor with `BLOOD_CPU=x86-64`.
 
 ## Sources

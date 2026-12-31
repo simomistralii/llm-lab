@@ -127,7 +127,7 @@ fn turns_of(c: llmlab.pack.Config) -> Vec<f64> {
             let keep = 1.0 - y.max(0.0).min(1.0)
             t = t / c.yarn * (1.0 - keep) + t * keep
         }
-        out.push(t / c.rope_linear)
+        out.push(t / c.rope_linear / if c.rope_factors.len() > 0 { c.rope_factors[i] } else { 1.0 })
     }
     out
 }

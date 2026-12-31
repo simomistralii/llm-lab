@@ -407,6 +407,49 @@ PRODUCT(mul_curve)
     }
 END
 
+// The levels of the IQ2 formats, half of those of IQ3_XXS, and those of IQ3_S, with the sign in the fourth bit.
+#define DOTS 0x2B1908ull
+#define GRID 0x1F1A16120E0A0602ull
+#define ODDS 0x0F0D0B0907050301ull
+INLINE float level1(u64 levels, u32 v) {
+    float m = (float)(u32)(levels >> ((v & 7) * 8) & 255);
+    return v & 8 ? -m : m;
+}
+INLINE float levels16(u64 levels, const u32 *v, const G float *x) {
+    float s = 0.0f;
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 4; i++, x += 4) {
+        float t = level1(levels, v[i]) * x[0];
+        t = fma1(level1(levels, v[i] >> 8), x[1], t);
+        t = fma1(level1(levels, v[i] >> 4), x[2], t);
+        s += fma1(level1(levels, v[i] >> 12), x[3], t);
+    }
+    return s;
+}
+#define UNEVEN(levels, by) \
+    w += g * (cols / 256 * 1104); \
+    for (u64 b = 0; b < cols / 256; b++, w += 1104) { \
+        u32 v[64]; \
+        float d = at_f16(w + r * 2) * by; \
+        _Pragma("clang loop unroll(full)") for (int i = 0; i < 64; i++) v[i] = *(const G u16 *)(w + 24 + i / 8 * 136 + i % 8 * 16 + r * 2); \
+        float s = 0.0f; \
+        _Pragma("clang loop unroll(full)") for (int j = 0; j < 8; j++, x += 32) { \
+            u32 f = w[16 + j * 136 + r]; \
+            s = fma1((float)(f & 15) + 0.5f, levels16(levels, v + j * 8, x), s); \
+            s = fma1((float)(f >> 4) + 0.5f, levels16(levels, v + j * 8 + 4, x + 16), s); \
+        } \
+        tot = fma1(d, s, tot); \
+    }
+PRODUCT(mul_dots)
+    UNEVEN(DOTS, 0.25f)
+END
+PRODUCT(mul_grid)
+    UNEVEN(GRID, 1.0f)
+END
+PRODUCT(mul_odds)
+    UNEVEN(ODDS, 2.0f)
+END
+
 INLINE float bytes(const u32 *v, const G float *x, int words) {
     float s = 0.0f;
 #pragma clang loop unroll(full)

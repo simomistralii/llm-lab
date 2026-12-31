@@ -42,7 +42,7 @@ def vocab(w, n):
     w.add_eos_token_id(n - 1)
 
 
-def model(path, arch, quant, expert_quant=None, embd=256, ff=512, heads=4, kv=2, dim=64, layers=3, experts=0, used=0, n=512, ctx=4096, seed=1, tied=False):
+def model(path, arch, quant, expert_quant=None, embd=256, ff=512, heads=4, kv=2, dim=64, layers=3, experts=0, used=0, n=512, ctx=4096, seed=1, tied=False, far=False):
     rng = np.random.default_rng(seed)
     w = gguf.GGUFWriter(path, arch)
     w.add_name(os.path.basename(path))
@@ -90,6 +90,9 @@ def model(path, arch, quant, expert_quant=None, embd=256, ff=512, heads=4, kv=2,
     xq = expert_quant or quant
     add("token_embd.weight", (n, embd), q if q != T.MXFP4 else T.F16, 1.0)
     ones("output_norm.weight", embd)
+    if far:
+        # What Llama 3.1 does to its slower turns.
+        w.add_tensor("rope_freqs.weight", np.linspace(1.0, 8.0, dim // 2, dtype=np.float32))
     if not tied:
         add("output.weight", (n, embd), q if q != T.MXFP4 else T.Q8_0)
     for i in range(layers):
@@ -236,13 +239,14 @@ def qwen4(path, quant=T.F32, expert=T.F32, thin=T.F32, table=T.F32, merged=True,
 
 
 def quantize(x, q):
-    if q in (T.Q2_K, T.Q3_K, T.Q4_K, T.Q5_K, T.IQ4_XS, T.IQ4_NL):
+    if q in (T.Q2_K, T.Q3_K, T.Q4_K, T.Q5_K, T.IQ4_XS, T.IQ4_NL, T.IQ2_XXS, T.IQ2_XS, T.IQ2_S, T.IQ3_XXS, T.IQ3_S):
         # gguf-py can't round to these: random blocks whose scales are ordinary numbers.
         size = gguf.GGML_QUANT_SIZES[q][1]
         blocks = x.size // gguf.GGML_QUANT_SIZES[q][0]
         raw = np.random.default_rng(int(abs(x.flat[0]) * 1e6)).integers(0, 256, (blocks, size), dtype=np.uint8)
         for at, v in {T.Q4_K: ((0, 2.5e-4), (2, 2.0e-3)), T.Q5_K: ((0, 1.2e-4), (2, 2.0e-3)), T.Q3_K: ((108, 1.2e-3),), T.Q2_K: ((80, 5e-3), (82, 7e-3)),
-                      T.IQ4_XS: ((0, 6e-5),), T.IQ4_NL: ((0, 1.5e-2),)}[q]:
+                      T.IQ4_XS: ((0, 6e-5),), T.IQ4_NL: ((0, 1.5e-2),), T.IQ2_XXS: ((0, 1.5e-3),), T.IQ2_XS: ((0, 1.5e-3),),
+                      T.IQ2_S: ((0, 1.5e-3),), T.IQ3_XXS: ((0, 6e-4),), T.IQ3_S: ((0, 1.5e-4),)}[q]:
             raw[:, at:at + 2] = np.frombuffer(np.float16(v).tobytes(), np.uint8)
         return raw.reshape(*x.shape[:-1], -1)
     return gguf.quants.quantize(x, q)
@@ -254,13 +258,15 @@ if __name__ == "__main__":
     p = lambda name: os.path.join(out, name + ".gguf")
     model(p("llama-f32"), "llama", T.F32)
     model(p("llama-q8_0"), "llama", T.Q8_0, tied=True)
+    model(p("llama-f32-far"), "llama", T.F32, far=True)
     model(p("qwen2-q4_0"), "qwen2", T.Q4_0)
     model(p("qwen3-f16"), "qwen3", T.F16)
     model(p("qwen3moe-f32"), "qwen3moe", T.F32, experts=8, used=3)
     model(p("qwen3moe-q4_0"), "qwen3moe", T.Q4_0, experts=16, used=4)
     model(p("gpt-oss-mxfp4"), "gpt-oss", T.MXFP4, experts=8, used=4)
     model(p("gpt-oss-f32"), "gpt-oss", T.F32, experts=8, used=2)
-    for name, q in (("q2_k", T.Q2_K), ("q3_k", T.Q3_K), ("q4_k", T.Q4_K), ("q5_k", T.Q5_K), ("iq4_xs", T.IQ4_XS)):
+    for name, q in (("q2_k", T.Q2_K), ("q3_k", T.Q3_K), ("q4_k", T.Q4_K), ("q5_k", T.Q5_K), ("iq4_xs", T.IQ4_XS),
+                    ("iq2_xxs", T.IQ2_XXS), ("iq2_xs", T.IQ2_XS), ("iq2_s", T.IQ2_S), ("iq3_xxs", T.IQ3_XXS), ("iq3_s", T.IQ3_S)):
         model(p("qwen3moe-" + name), "qwen3moe", T.Q8_0, q, experts=8, used=3)
     qwen4(p("qwen4exp-f32"))
     qwen4(p("qwen4exp-f32-ahead"), mtp=True)

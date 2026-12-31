@@ -48,7 +48,7 @@ for path in sorted(glob.glob(os.path.join(folder, "*.gguf"))):
         got = scores(out(lab, "logits", packed, "--tokens", ids, "--gpu", "--context", "1024", *more, env=env))
         err, same = error(got, want), (got.argmax(1) == want.argmax(1)).mean()
         line += f"  {how}: error {err:.1e}, same best token {same:.0%}"
-        fine = fine and err <= (2e-3 if exact else 8e-2) and same >= (1 if exact else 0.9)
+        fine = fine and err <= (2e-3 if exact else 8e-2) and same >= (1 if exact else 0.85 if "iq" in name else 0.9)
     judge(line, fine)
     for where in ([], ["--gpu", "--context", "1024"]):
         args = ["--tokens", ids, *where]

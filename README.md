@@ -150,11 +150,11 @@ If replies are strange, compare with llama.cpp on the same GGUF at `--temp 0`. D
 
 | | |
 | --- | --- |
-| Models | Qwen4 (`qwen4exp`, text only), gpt-oss, Qwen3-MoE, Qwen3, Qwen2 and 2.5, Llama 3.0 |
-| Weights | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, Q4_0, IQ4_XS, IQ4_NL, MXFP4 |
+| Models | Qwen4 (`qwen4exp`, text only), gpt-oss, Qwen3-MoE, Qwen3, Qwen2 and 2.5, Llama 3 to 3.3 (not 4) |
+| Weights | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, Q4_0, MXFP4, IQ4_XS, IQ4_NL, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS |
 | Files | One, or several parts |
 
-Files such as Q4_K_M mix these formats, and work. The IQ formats with 3 bits or fewer and Llama 3.1 and later aren't supported yet. Other files are refused with a reason, which names the format.
+Files such as Q4_K_M mix these formats, and work. IQ3 and IQ2 weights are taken out of their tables when they are read, so they take about 4.3 bits each in memory: as fast as IQ4_XS, but no smaller. Other files are refused with a reason, which names the format.
 
 ## Limits
 
@@ -170,7 +170,7 @@ Files such as Q4_K_M mix these formats, and work. The IQ formats with 3 bits or 
 
 [Continuous integration](.github/workflows/ci.yml) does all of this on Linux for every change, and builds and runs the program on Windows:
 
-- **Against llama.cpp**, at a fixed version (`tools/against_llama.sh`). The scores of 18 small models: with F32 and F16 they differ by less than 0.1%, and the best token is always the same. With 2 to 8 bits they differ by 1 to 7%, because llama.cpp rounds vectors to 8 bits where this engine keeps 16, and the best token is the same for 92 to 100%. The weights of these models are random, which makes such differences larger. More than 18,000 texts are split into exactly the same tokens.
+- **Against llama.cpp**, at a fixed version (`tools/against_llama.sh`). The scores of 24 small models: with F32 and F16 they differ by less than 0.1%, and the best token is always the same. With 2 to 8 bits they differ by 1 to 7%, because llama.cpp rounds vectors to 8 bits where this engine keeps 16, and the best token is the same for 86 to 100%. The weights of these models are random, which makes such differences larger. More than 18,000 texts are split into exactly the same tokens.
 - **Damaged files** (`tools/fuzz.py`): hundreds of GGUF and packed files that were cut off or changed have to give a message or a reply, never a crash.
 - **Little memory** gives the same bytes as a lot of it (`tools/check_limits.py`).
 - **Kernels, cache and context** against slow and simple versions (`blood test --engine native`).
@@ -194,7 +194,7 @@ It builds llama.cpp for the processor, gives both programs the same tokens, and 
 
 ## Credits
 
-llama.cpp and ggml by Georgi Gerganov and contributors (MIT) defined GGUF, the weight formats and the tokenizer rules that this program follows, and it is the reference for all checks. No code was copied from them. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+llama.cpp and ggml by Georgi Gerganov and contributors (MIT) defined GGUF, the weight formats and the tokenizer rules that this program follows, and it is the reference for all checks. No code was copied from them, only the tables of the IQ2 and IQ3 formats. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 ## License
 

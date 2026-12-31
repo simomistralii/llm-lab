@@ -2,7 +2,7 @@
 
 ## llama.cpp and ggml
 
-The weight formats, tokenizer rules and YaRN scaling in this repository follow llama.cpp and ggml.
+The weight formats, tokenizer rules and YaRN scaling in this repository follow llama.cpp and ggml. `src/grids.blood` holds the tables of their IQ2 and IQ3 formats.
 
 MIT License
 

@@ -91,7 +91,7 @@ EXPORT R cuModuleLoadData(void **m, const char *text) { return *m = (void *)1, s
 #define F(i) (*(double *)a[i])
 #define MUL(name) static void run_##name(void **a) { name(P(0), P(1), P(2), P(3), N(4), N(5), N(6), N(7), N(8), P(9), N(10), N(11), N(12)); }
 MUL(mul_full) MUL(mul_nib) MUL(mul_knib) MUL(mul_mx) MUL(mul_byte) MUL(mul_half) MUL(mul_five) MUL(mul_three) MUL(mul_two)
-MUL(mul_short) MUL(mul_brain) MUL(mul_curve) MUL(mul_bent)
+MUL(mul_short) MUL(mul_brain) MUL(mul_curve) MUL(mul_bent) MUL(mul_dots) MUL(mul_grid) MUL(mul_odds)
 static void run_add(void **a) { add(P(0), P(1), N(2), N(3)); }
 static void run_norm(void **a) { norm(P(0), P(1), P(2), N(3), N(4), N(5), F(6)); }
 static void run_short_norm(void **a) { short_norm(P(0), P(1), P(2), N(3), N(4), F(5)); }
@@ -125,7 +125,7 @@ static void run_best(void **a) { best(P(0), P(1), P(2), N(3), N(4), N(5), N(6));
 #define W(name) { #name, run_##name, 1 }
 typedef struct { const char *name; void (*run)(void **); int whole; } Kernel;
 static Kernel kernels[] = {
-    W(mul_full), W(mul_nib), W(mul_knib), W(mul_mx), W(mul_byte), W(mul_half), W(mul_five), W(mul_three), W(mul_two), W(mul_short), W(mul_brain), W(mul_curve), W(mul_bent),
+    W(mul_full), W(mul_nib), W(mul_knib), W(mul_mx), W(mul_byte), W(mul_half), W(mul_five), W(mul_three), W(mul_two), W(mul_short), W(mul_brain), W(mul_curve), W(mul_bent), W(mul_dots), W(mul_grid), W(mul_odds),
     K(add), W(norm), K(short_norm), K(turn), K(keep), K(match), K(mix), K(blend), W(pick), K(gate), K(gather),
     K(take), K(conv), K(save), K(learn), K(close), K(ready), K(keep_ready), W(pool), K(score), W(choose), W(shared_gate), W(say),
     K(copy), K(join), W(best),

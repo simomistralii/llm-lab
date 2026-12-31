@@ -12,6 +12,11 @@ pub const Q3_K: u32 = 11
 pub const Q4_K: u32 = 12
 pub const Q5_K: u32 = 13
 pub const Q6_K: u32 = 14
+pub const IQ2_XXS: u32 = 16
+pub const IQ2_XS: u32 = 17
+pub const IQ3_XXS: u32 = 18
+pub const IQ3_S: u32 = 21
+pub const IQ2_S: u32 = 22
 pub const IQ4_NL: u32 = 20
 pub const IQ4_XS: u32 = 23
 pub const BF16: u32 = 30
@@ -29,7 +34,7 @@ pub fn name_of(kind: u32) -> str {
 }
 
 pub fn Unsupported.message(u: Unsupported) -> str {
-    "the weight format ${name_of(u.kind)} isn't supported yet: use a file with F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, IQ4_XS, Q4_0 or MXFP4"
+    "the weight format ${name_of(u.kind)} isn't supported yet: use a file with F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, Q4_0, MXFP4, or IQ2 to IQ4"
 }
 
 /// Values per block and bytes per block.
@@ -37,6 +42,7 @@ pub fn layout(kind: u32) -> (u64, u64) fails { Unsupported } {
     match kind {
         F32 => (1, 4), F16 | BF16 => (1, 2), Q4_0 | IQ4_NL => (32, 18), Q5_0 => (32, 22), IQ4_XS => (256, 136), Q8_0 => (32, 34),
         Q2_K => (256, 84), Q3_K => (256, 110), Q4_K => (256, 144), Q5_K => (256, 176), Q6_K => (256, 210), MXFP4 => (32, 17),
+        IQ2_XXS => (256, 66), IQ2_XS => (256, 74), IQ2_S => (256, 82), IQ3_XXS => (256, 98), IQ3_S => (256, 110),
         _ => fail Unsupported { kind },
     }
 }
@@ -50,7 +56,7 @@ pub fn row_bytes(kind: u32, cols: u64) -> u64 fails { Unsupported } {
 /// The packed format that holds the weights of `kind`.
 pub fn target(kind: u32) -> llmlab.kern.Fmt fails { Unsupported } {
     match kind {
-        F32 => .Full, F16 => .Short, BF16 => .Brain, IQ4_NL => .Bent, IQ4_XS => .Curve, Q4_0 => .Nib, Q8_0 => .Byte, Q2_K => .Two, Q3_K => .Three, Q4_K => .Knib, Q5_K => .Five, Q6_K => .Half, MXFP4 => .Mx,
+        F32 => .Full, F16 => .Short, BF16 => .Brain, IQ4_NL => .Bent, IQ4_XS => .Curve, IQ2_XXS | IQ2_XS | IQ2_S => .Dots, IQ3_XXS => .Grid, IQ3_S => .Odds, Q4_0 => .Nib, Q8_0 => .Byte, Q2_K => .Two, Q3_K => .Three, Q4_K => .Knib, Q5_K => .Five, Q6_K => .Half, MXFP4 => .Mx,
         _ => fail Unsupported { kind },
     }
 }
@@ -115,7 +121,61 @@ fn factor(s: [u8], j: u64) -> i8 {
     (low | (((s[2 + j / 4] >> (j % 4 * 2).to_u8()) & 3) << 4)).to_i8() - 32
 }
 
+/// The formats that keep 7 of 8 signs have an even number of minuses.
+fn eighth(v: u8) -> u8 {
+    let odd = v ^ (v >> 4)
+    odd = odd ^ (odd >> 2)
+    v | (((odd ^ (odd >> 1)) & 1) << 7)
+}
+
+fn four_at(s: [u8], at: u64) -> u32 { u16_at(s, at).to_u32() | (u16_at(s, at + 2).to_u32() << 16) }
+
+/// The weights of a block of 256 of an `IQ2` or `IQ3` format: a level and in the fourth bit the sign, and a factor for each 16.
+fn uneven(kind: u32, s: [u8], mut out: [u8; 256], mut by: [u8; 16]) {
+    for i in 0..32u64 {
+        let (part, l) = (i / 4, i % 4)
+        // The levels of 8 weights in 2 or 3 bits each.
+        let (levels, signs): (u32, u8) = match kind {
+            IQ2_XXS => {
+                let rest = four_at(s, 2 + part * 8 + 4)
+                if l == 0 { by[part * 2] = (rest >> 28).to_u8(); by[part * 2 + 1] = by[part * 2] }
+                (llmlab.grids.IQ2_XXS[s[2 + part * 8 + l].to_u64()].to_u32(), eighth(((rest >> (7 * l).to_u32()) & 127).to_u8()))
+            }
+            IQ2_XS => {
+                let q = u16_at(s, 2 + i * 2)
+                by[i / 2] = (s[66 + part] >> (l / 2 * 4).to_u8()) & 15
+                (llmlab.grids.IQ2_XS[(q & 511).to_u64()].to_u32(), eighth((q >> 9).to_u8()))
+            }
+            IQ2_S => {
+                by[i / 2] = (s[74 + part] >> (l / 2 * 4).to_u8()) & 15
+                let at = s[2 + i].to_u64() | (((s[66 + part] >> (l * 2).to_u8()) & 3).to_u64() << 8)
+                (llmlab.grids.IQ2_S[at].to_u32(), s[34 + i])
+            }
+            IQ3_XXS => {
+                let rest = four_at(s, 66 + part * 4)
+                by[i / 2] = (rest >> 28).to_u8()
+                let (a, b) = (llmlab.grids.IQ3_XXS[s[2 + i * 2].to_u64()], llmlab.grids.IQ3_XXS[s[3 + i * 2].to_u64()])
+                (a.to_u32() | (b.to_u32() << 12), eighth(((rest >> (7 * l).to_u32()) & 127).to_u8()))
+            }
+            _ => {
+                by[i / 2] = (s[106 + part / 2] >> (part % 2 * 4).to_u8()) & 15
+                let high = s[66 + part].to_u64()
+                let (a, b) = (llmlab.grids.IQ3_S[s[2 + i * 2].to_u64() | (((high >> (l * 2)) & 1) << 8)], llmlab.grids.IQ3_S[s[3 + i * 2].to_u64() | (((high >> (l * 2 + 1)) & 1) << 8)])
+                (a.to_u32() | (b.to_u32() << 12), s[74 + i])
+            }
+        }
+        let wide: u32 = if kind == IQ3_XXS || kind == IQ3_S { 3 } else { 2 }
+        for j in 0..8u64 {
+            let level = (levels >> (wide * j.to_u32())) & ((1 << wide) - 1)
+            out[i * 8 + j] = level.to_u8() | (((signs >> j.to_u8()) & 1) << 3)
+        }
+    }
+}
+
 const MX: [f32; 16] = [0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0]
+
+const TWO: [f32; 8] = [8.0, 25.0, 43.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+const THREE: [f32; 8] = [4.0, 12.0, 20.0, 28.0, 36.0, 44.0, 52.0, 62.0]
 
 /// The values of a row.
 pub fn to_f32(kind: u32, src: [u8], mut out: [f32]) fails { Unsupported } {
@@ -153,6 +213,21 @@ pub fn to_f32(kind: u32, src: [u8], mut out: [f32]) fails { Unsupported } {
                         out[b * 256 + j * 32 + i] = d * STEPS[(s[8 + j * 16 + i] & 15).to_u64()]
                         out[b * 256 + j * 32 + 16 + i] = d * STEPS[(s[8 + j * 16 + i] >> 4).to_u64()]
                     }
+                }
+            }
+        }
+        IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS | IQ3_S => {
+            let (_, size) = layout(kind)?
+            let q: [u8; 256] = [0; 256]
+            let f: [u8; 16] = [0; 16]
+            for b in 0..n / 256 {
+                let s = src[b * size..(b + 1) * size]
+                uneven(kind, s, mut q, mut f)
+                let d = half_at(s, 0) * match kind { IQ3_XXS => 0.5, IQ3_S => 2.0, _ => 0.25 }
+                for i in 0..256u64 {
+                    let level = (q[i] & 7).to_u64()
+                    let v = d * (f[i / 16].to_f32() + 0.5) * match kind { IQ3_XXS => THREE[level], IQ3_S => (level * 2 + 1).to_f32(), _ => TWO[level] }
+                    out[b * 256 + i] = if q[i] > 7 { -v } else { v }
                 }
             }
         }
@@ -326,6 +401,25 @@ fn pack_row(kind: u32, f: llmlab.kern.Fmt, from: [u8], r: u64, cols: u64, mut wh
                     let part = b * 1104 + 16 + j * 136
                     g[part + r] = factor(s, j).to_u8()
                     put_steps(mut g, part + 8, r, s[8 + j * 16..24 + j * 16])
+                }
+            }
+        }
+        .Dots | .Grid | .Odds => {
+            let (_, size) = layout(kind)?
+            let codes: [u8; 256] = [0; 256]
+            let by: [u8; 16] = [0; 16]
+            for b in 0..cols / 256 {
+                let s = from[b * size..(b + 1) * size]
+                uneven(kind, s, mut codes, mut by)
+                put_half(mut g, b * 1104 + r * 2, s, 0)
+                for j in 0..8u64 {
+                    let part = b * 1104 + 16 + j * 136
+                    g[part + r] = by[j * 2] | (by[j * 2 + 1] << 4)
+                    for i in 0..32u64 {
+                        let (at, upper) = mx_at(r, i)
+                        let v = codes[j * 32 + i]
+                        g[part + 8 + at] = g[part + 8 + at] | if upper { v << 4 } else { v }
+                    }
                 }
             }
         }

@@ -35,19 +35,26 @@ pub enum Fmt {
     Curve,
     /// `IQ4_NL`: the same steps with a scale for each 32 columns: 144 bytes.
     Bent,
+    /// `IQ2_S`, `IQ2_XS` and `IQ2_XXS`, taken out of their tables: for each 256 columns 8 scales, and for each 32 of them 8 pairs of small
+    /// factors, one for each 16 columns, and nibbles of a sign and one of 3 levels: 138 bytes.
+    Dots,
+    /// The same for `IQ3_XXS`, with 8 levels.
+    Grid,
+    /// The same for `IQ3_S`, whose levels are the odd numbers up to 15.
+    Odds,
 }
 
 /// Whether the weights are numbers of their own, so that vectors aren't rounded.
 pub fn Fmt.exact(f: Fmt) -> bool { match f { .Full | .Short | .Brain => true, _ => false } }
 
-pub fn Fmt.code(f: Fmt) -> u64 { match f { .Full => 0, .Nib => 1, .Knib => 2, .Mx => 3, .Byte => 4, .Half => 5, .Five => 6, .Three => 7, .Two => 8, .Short => 9, .Brain => 10, .Curve => 11, .Bent => 12 } }
+pub fn Fmt.code(f: Fmt) -> u64 { match f { .Full => 0, .Nib => 1, .Knib => 2, .Mx => 3, .Byte => 4, .Half => 5, .Five => 6, .Three => 7, .Two => 8, .Short => 9, .Brain => 10, .Curve => 11, .Bent => 12, .Dots => 13, .Grid => 14, .Odds => 15 } }
 
 pub fn Fmt.from_code(c: u64) -> Option<Fmt> {
-    match c { 0 => .Some(.Full), 1 => .Some(.Nib), 2 => .Some(.Knib), 3 => .Some(.Mx), 4 => .Some(.Byte), 5 => .Some(.Half), 6 => .Some(.Five), 7 => .Some(.Three), 8 => .Some(.Two), 9 => .Some(.Short), 10 => .Some(.Brain), 11 => .Some(.Curve), 12 => .Some(.Bent), _ => .None }
+    match c { 0 => .Some(.Full), 1 => .Some(.Nib), 2 => .Some(.Knib), 3 => .Some(.Mx), 4 => .Some(.Byte), 5 => .Some(.Half), 6 => .Some(.Five), 7 => .Some(.Three), 8 => .Some(.Two), 9 => .Some(.Short), 10 => .Some(.Brain), 11 => .Some(.Curve), 12 => .Some(.Bent), 13 => .Some(.Dots), 14 => .Some(.Grid), 15 => .Some(.Odds), _ => .None }
 }
 
 /// Columns that share a scale, so a matrix has a multiple of this many.
-pub fn Fmt.block(f: Fmt) -> u64 { match f { .Full | .Short | .Brain => 1, .Knib | .Five | .Three | .Two | .Curve => 256, _ => 32 } }
+pub fn Fmt.block(f: Fmt) -> u64 { match f { .Full | .Short | .Brain => 1, .Knib | .Five | .Three | .Two | .Curve | .Dots | .Grid | .Odds => 256, _ => 32 } }
 
 /// Bytes of 8 rows with `cols` columns.
 pub fn Fmt.group_bytes(f: Fmt, cols: u64) -> u64 {
@@ -62,7 +69,7 @@ pub fn Fmt.group_bytes(f: Fmt, cols: u64) -> u64 {
         .Three => cols / 256 * 912,
         .Two => cols / 256 * 672,
         .Short | .Brain => cols * 16,
-        .Curve => cols / 256 * 1104,
+        .Curve | .Dots | .Grid | .Odds => cols / 256 * 1104,
         .Bent => cols / 32 * 144,
     }
 }
@@ -180,13 +187,18 @@ fn Act.round(mut a: Act, src: [f32], first: u64, w: u64, lane: u64) {
 
 /// How the kernels unpack weights. Its value is known where it is used, so nothing of it is left in the machine code.
 /// A trait would read better, but the compiler doesn't always inline its methods.
-@derive(Copy) enum Unpack { Nibbles, Table, Bytes8, Fives, Threes, Twos, Steps }
+@derive(Copy, Eq) enum Unpack { Nibbles, Table, Bytes8, Fives, Threes, Twos, Steps, Dots, Grid, Odds }
 
 /// `MXFP4` weights doubled and plus 12, which makes all of them whole and none negative.
 const MX: [u8; 16] = [12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0]
 
 /// The 16 steps of the `IQ4` formats, plus 127.
 const STEPS: [u8; 16] = [0, 23, 44, 62, 78, 92, 105, 117, 128, 140, 152, 165, 180, 196, 216, 240]
+
+/// The levels of the `IQ2` formats plus 43, half of those of `IQ3_XXS` plus 31, and those of `IQ3_S` plus 15, with the sign in the fourth bit.
+const DOTS: [u8; 16] = [51, 68, 86, 43, 43, 43, 43, 43, 35, 18, 0, 43, 43, 43, 43, 43]
+const GRID: [u8; 16] = [33, 37, 41, 45, 49, 53, 57, 62, 29, 25, 21, 17, 13, 9, 5, 0]
+const ODDS: [u8; 16] = [16, 18, 20, 22, 24, 26, 28, 30, 14, 12, 10, 8, 6, 4, 2, 0]
 
 /// Two neighbouring weights of all 8 rows as 16 whole numbers.
 @inline(always) @overflow(wrap)
@@ -208,6 +220,14 @@ fn pair(u: Unpack, w: [u8], p: u64) -> simd<i16, 16> {
             let m = std.simd.u8x16.splat(15)
             let i = if p % 2 == 0 { v & m } else { (v >> 4) & m }
             std.simd.i16x16.widen_u8(std.simd.u8x16.from_array(STEPS).swizzle(i))
+        }
+        .Dots | .Grid | .Odds => {
+            let v = std.simd.u8x16.load(w, p / 2 * 16)
+            let m = std.simd.u8x16.splat(15)
+            let i = if p % 2 == 0 { v & m } else { (v >> 4) & m }
+            if u == .Dots { std.simd.i16x16.widen_u8(std.simd.u8x16.from_array(DOTS).swizzle(i)) - std.simd.i16x16.splat(43) }
+            else if u == .Odds { std.simd.i16x16.widen_u8(std.simd.u8x16.from_array(ODDS).swizzle(i)) - std.simd.i16x16.splat(15) }
+            else { std.simd.i16x16.widen_u8(std.simd.u8x16.from_array(GRID).swizzle(i)) - std.simd.i16x16.splat(31) }
         }
         .Bytes8 => {
             let v = std.simd.i16x16.load(w, p / 2 * 32)
@@ -556,6 +576,46 @@ fn curve4(w: [u8], a: Act, first: u64, mut y: [f32]) {
     for k in 0..4u64 { tot[k].store_slice(mut y, k * 8) }
 }
 
+/// `Dots`, `Grid` and `Odds`. What the factors stand for is `by` times half more than them.
+@inline(always) @overflow(wrap)
+fn uneven1(u: Unpack, by: f32, w: [u8], a: Act, first: u64, mut y: [f32]) {
+    let blocks = a.cols / 32
+    let x = a.q[first * a.cols..(first + 1) * a.cols]
+    let tot = std.simd.f32x8.splat(0.0)
+    for b in 0..blocks {
+        let ws = w[b / 8 * 1104..(b / 8 + 1) * 1104]
+        let wb = ws[16 + b % 8 * 136..152 + b % 8 * 136]
+        let xb = x[b * 32..b * 32 + 32]
+        let sx = std.simd.f32x8.splat(a.scale[first * blocks + b])
+        for h in 0..2u64 {
+            let i = eight1(u, wb[8..136], xb, h * 8, std.simd.i32x8.splat(0))
+            let f = (taken(if h == 0 { .Lower } else { .Upper }, wb, 0) + std.simd.f32x8.splat(0.5)) * std.simd.f32x8.splat(by)
+            tot = std.simd.f32x8.fma(scales_f16(ws, 0) * f * sx, i.to_f32(), tot)
+        }
+    }
+    tot.store_slice(mut y, 0)
+}
+
+@inline(always) @overflow(wrap)
+fn uneven4(u: Unpack, by: f32, w: [u8], a: Act, first: u64, mut y: [f32]) {
+    let blocks = a.cols / 32
+    let x = a.q[first * a.cols..(first + 4) * a.cols]
+    let scale = a.scale[first * blocks..(first + 4) * blocks]
+    let tot: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+    for b in 0..blocks {
+        let ws = w[b / 8 * 1104..(b / 8 + 1) * 1104]
+        let wb = ws[16 + b % 8 * 136..152 + b % 8 * 136]
+        let xb = x[b * 128..b * 128 + 128]
+        for h in 0..2u64 {
+            let i: [simd<i32, 8>; 4] = [std.simd.i32x8.splat(0); 4]
+            eight4(u, wb[8..136], xb, h * 8, mut i)
+            let f = (taken(if h == 0 { .Lower } else { .Upper }, wb, 0) + std.simd.f32x8.splat(0.5)) * std.simd.f32x8.splat(by)
+            for k in 0..4u64 { tot[k] = std.simd.f32x8.fma(scales_f16(ws, 0) * f * std.simd.f32x8.splat(scale[b * 4 + k]), i[k].to_f32(), tot[k]) }
+        }
+    }
+    for k in 0..4u64 { tot[k].store_slice(mut y, k * 8) }
+}
+
 /// The weights of 8 rows in column `c`.
 @inline(always)
 fn column(f: Fmt, w: [u8], c: u64) -> simd<f32, 8> {
@@ -630,6 +690,9 @@ pub fn group(f: Fmt, w: [u8], a: Act, mut y: [f32]) {
             .Short => full4(.Short, w, a, i, mut y[i * 8..i * 8 + 32]),
             .Brain => full4(.Brain, w, a, i, mut y[i * 8..i * 8 + 32]),
             .Curve => curve4(w, a, i, mut y[i * 8..i * 8 + 32]),
+            .Dots => uneven4(.Dots, 0.25, w, a, i, mut y[i * 8..i * 8 + 32]),
+            .Grid => uneven4(.Grid, 1.0, w, a, i, mut y[i * 8..i * 8 + 32]),
+            .Odds => uneven4(.Odds, 2.0, w, a, i, mut y[i * 8..i * 8 + 32]),
             .Bent => plain4(.Steps, 127, f, 16, 128, w, a, i, mut y[i * 8..i * 8 + 32]),
             .Nib => plain4(.Nibbles, 8, f, 16, 128, w, a, i, mut y[i * 8..i * 8 + 32]),
             .Knib => knib4(.Nibbles, 144, w, a, i, mut y[i * 8..i * 8 + 32]),
@@ -648,6 +711,9 @@ pub fn group(f: Fmt, w: [u8], a: Act, mut y: [f32]) {
             .Short => full1(.Short, w, a, i, mut y[i * 8..i * 8 + 8]),
             .Brain => full1(.Brain, w, a, i, mut y[i * 8..i * 8 + 8]),
             .Curve => curve1(w, a, i, mut y[i * 8..i * 8 + 8]),
+            .Dots => uneven1(.Dots, 0.25, w, a, i, mut y[i * 8..i * 8 + 8]),
+            .Grid => uneven1(.Grid, 1.0, w, a, i, mut y[i * 8..i * 8 + 8]),
+            .Odds => uneven1(.Odds, 2.0, w, a, i, mut y[i * 8..i * 8 + 8]),
             .Bent => plain1(.Steps, 127, f, 16, 128, w, a, i, mut y[i * 8..i * 8 + 8]),
             .Nib => plain1(.Nibbles, 8, f, 16, 128, w, a, i, mut y[i * 8..i * 8 + 8]),
             .Knib => knib1(.Nibbles, 144, w, a, i, mut y[i * 8..i * 8 + 8]),

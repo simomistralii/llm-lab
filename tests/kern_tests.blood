@@ -11,6 +11,7 @@ fn blocks(kind: u32, n: u64, mut t: std.Tape) -> Vec<u8> {
         for _ in 0..size { b.push(t.pick(256).to_u8()) }
         // Exponents of f16 scales between 2^-9 and 2^-2, of MXFP4 between 2^-8 and 2^7, of f32 near 1.
         if kind == llmlab.repack.Q4_0 || kind == llmlab.repack.IQ4_NL || kind == llmlab.repack.IQ4_XS || kind == llmlab.repack.Q8_0 || kind == llmlab.repack.F16 { b[1] = 32 | (b[1] & 3) }
+        if kind >= llmlab.repack.IQ2_XXS && kind <= llmlab.repack.IQ2_S && kind != llmlab.repack.IQ4_NL { b[1] = 32 | (b[1] & 3) }
         if kind == llmlab.repack.Q3_K { b[109] = 32 | (b[109] & 3) }
         if kind == llmlab.repack.Q2_K { b[81] = 32 | (b[81] & 3); b[83] = 32 | (b[83] & 3) }
         if kind == llmlab.repack.Q4_K || kind == llmlab.repack.Q5_K { b[1] = 32 | (b[1] & 3); b[3] = 32 | (b[3] & 3) }
@@ -59,7 +60,8 @@ needs { std.tasks.Tasks } fails { llmlab.repack.Unsupported } {
 
 test "every format gives the products of its own values" (seed: u64, mut t: std.Tape) {
     provide { std.tasks.PoolTasks } {
-        for kind in [llmlab.repack.F32, llmlab.repack.F16, llmlab.repack.BF16, llmlab.repack.IQ4_NL, llmlab.repack.IQ4_XS, llmlab.repack.Q4_0, llmlab.repack.Q8_0, llmlab.repack.Q2_K, llmlab.repack.Q3_K, llmlab.repack.Q4_K, llmlab.repack.Q5_K, llmlab.repack.Q6_K, llmlab.repack.MXFP4] {
+        for kind in [llmlab.repack.F32, llmlab.repack.F16, llmlab.repack.BF16, llmlab.repack.IQ4_NL, llmlab.repack.IQ4_XS, llmlab.repack.Q4_0, llmlab.repack.Q8_0, llmlab.repack.Q2_K, llmlab.repack.Q3_K, llmlab.repack.Q4_K, llmlab.repack.Q5_K, llmlab.repack.Q6_K, llmlab.repack.MXFP4,
+            llmlab.repack.IQ2_XXS, llmlab.repack.IQ2_XS, llmlab.repack.IQ2_S, llmlab.repack.IQ3_XXS, llmlab.repack.IQ3_S] {
             for count in [1u64, 4, 7] {
                 let worst = check(kind, 19, 512, count, mut t)?
                 // Rounding a vector to 16 bits costs up to 1 part in 65,534 of its largest value. The scales of `Q6_K` are rounded too.
@@ -72,7 +74,8 @@ test "every format gives the products of its own values" (seed: u64, mut t: std.
 
 test "a vector gives the same bits alone and among others" (seed: u64, mut t: std.Tape) {
     let (rows, cols, count) = (16u64, 512u64, 6u64)
-    for kind in [llmlab.repack.F32, llmlab.repack.F16, llmlab.repack.BF16, llmlab.repack.IQ4_NL, llmlab.repack.IQ4_XS, llmlab.repack.Q4_0, llmlab.repack.Q8_0, llmlab.repack.Q2_K, llmlab.repack.Q3_K, llmlab.repack.Q4_K, llmlab.repack.Q5_K, llmlab.repack.Q6_K, llmlab.repack.MXFP4] {
+    for kind in [llmlab.repack.F32, llmlab.repack.F16, llmlab.repack.BF16, llmlab.repack.IQ4_NL, llmlab.repack.IQ4_XS, llmlab.repack.Q4_0, llmlab.repack.Q8_0, llmlab.repack.Q2_K, llmlab.repack.Q3_K, llmlab.repack.Q4_K, llmlab.repack.Q5_K, llmlab.repack.Q6_K, llmlab.repack.MXFP4,
+            llmlab.repack.IQ2_XXS, llmlab.repack.IQ2_XS, llmlab.repack.IQ2_S, llmlab.repack.IQ3_XXS, llmlab.repack.IQ3_S] {
         let (n, _) = llmlab.repack.layout(kind)?
         let src = blocks(kind, rows * cols / n, mut t)
         let f = llmlab.repack.target(kind)?
