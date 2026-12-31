@@ -6,7 +6,8 @@
 //   cc -O2 -mavx2 -mfma -mf16c -fopenmp -shared -fPIC -o libcuda.so.1 gpu/fake_cuda.c -lm
 //   LD_LIBRARY_PATH=. ./llm-lab run model.llm -p "..." --gpu
 //
-// FAKE_CUDA_MB sets how much memory the pretended card has. On Windows, make nvcuda.dll with Clang; there, only copies are checked.
+// FAKE_CUDA_MB sets how much memory the pretended card has. FAKE_CUDA_BACKWARD=1 runs the threads in the opposite order: the
+// numbers must stay the same, because a real card has no order. On Windows, make nvcuda.dll with Clang; there, only copies are checked.
 
 #include <immintrin.h>
 #include <stdio.h>
@@ -35,10 +36,11 @@ INLINE unsigned short narrow(float x) { return _cvtss_sh(x, 0); }
 typedef int R;
 static size_t used, total = 4096ull << 20;
 static struct { u64 at, size; void *base; size_t whole; } pieces[4096];
-static int count;
+static int count, backward;
 
 EXPORT R cuInit(unsigned f) {
     const char *mb = getenv("FAKE_CUDA_MB");
+    backward = getenv("FAKE_CUDA_BACKWARD") != 0;
     if (mb) total = strtoull(mb, 0, 10) << 20;
     return 0;
 }
@@ -78,11 +80,12 @@ EXPORT R cuModuleLoadData(void **m, const char *text) { return *m = (void *)1, s
 #define P(i) ((void *)*(u64 *)a[i])
 #define N(i) (*(u64 *)a[i])
 #define F(i) (*(double *)a[i])
-#define MUL(name) static void run_##name(void **a) { name(P(0), P(1), P(2), P(3), N(4), N(5), N(6)); }
+#define MUL(name) static void run_##name(void **a) { name(P(0), P(1), P(2), P(3), N(4), N(5), N(6), N(7)); }
 MUL(mul_full) MUL(mul_nib) MUL(mul_knib) MUL(mul_mx) MUL(mul_byte) MUL(mul_half)
 static void run_add(void **a) { add(P(0), P(1), N(2), N(3)); }
 static void run_squares(void **a) { squares(P(0), P(1), N(2), N(3)); }
 static void run_norm(void **a) { norm(P(0), P(1), P(2), P(3), N(4), N(5), F(6)); }
+static void run_short_norm(void **a) { short_norm(P(0), P(1), P(2), N(3), N(4), F(5)); }
 static void run_turn(void **a) { turn(P(0), P(1), N(2), N(3), N(4), N(5)); }
 static void run_keep(void **a) { keep(P(0), P(1), P(2), P(3), P(4), N(5), N(6), N(7), N(8), N(9), N(10)); }
 static void run_match(void **a) { match(P(0), P(1), P(2), N(3), N(4), N(5), N(6), N(7), N(8), N(9), F(10), N(11)); }
@@ -95,7 +98,7 @@ static void run_gather(void **a) { gather(P(0), P(1), P(2), P(3), P(4), P(5), N(
 
 #define K(name) { #name, run_##name }
 static struct { const char *name; void (*run)(void **); } kernels[] = {
-    K(mul_full), K(mul_nib), K(mul_knib), K(mul_mx), K(mul_byte), K(mul_half), K(add), K(squares), K(norm), K(turn), K(keep), K(match), K(mix), K(blend),
+    K(mul_full), K(mul_nib), K(mul_knib), K(mul_mx), K(mul_byte), K(mul_half), K(add), K(squares), K(norm), K(short_norm), K(turn), K(keep), K(match), K(mix), K(blend),
     K(pick), K(plan), K(gate), K(gather),
 };
 
@@ -109,10 +112,11 @@ EXPORT R cuLaunchKernel(void *f, unsigned gx, unsigned gy, unsigned gz, unsigned
     if (bx != BLOCK || by != 1 || bz != 1 || gz != 1 || !gx || !gy) return 1;
     void (*run)(void **) = f;
 #pragma omp parallel for schedule(static)
-    for (long long i = 0; i < (long long)gx * gy; i++) {
+    for (long long k = 0; k < (long long)gx * gy; k++) {
+        long long i = backward ? (long long)gx * gy - 1 - k : k;
         job_ = i / gx;
         for (int t = 0; t < BLOCK; t++) {
-            thread_ = (u64)(i % gx) * BLOCK + t;
+            thread_ = (u64)(i % gx) * BLOCK + (backward ? BLOCK - 1 - t : t);
             run(a);
         }
     }

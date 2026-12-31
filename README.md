@@ -1,10 +1,10 @@
 # llm-lab
 
-Runs large language models that don't fit in memory. It is written from scratch in [Blood](https://github.com/anomalyco/blood), without FFI or `unsafe`, reads the same GGUF files as [llama.cpp](https://github.com/ggml-org/llama.cpp) and gives the same answers.
+Runs large language models that don't fit in memory. It is written from scratch in [Blood](https://github.com/anomalyco/blood), reads the same GGUF files as [llama.cpp](https://github.com/ggml-org/llama.cpp) and gives the same answers.
 
-A mixture-of-experts model only uses a few of its experts for each token. llm-lab keeps the ones that are used most in as much RAM as you allow, and reads the others from the SSD while it computes.
+A mixture-of-experts model only uses a few of its experts for each token. llm-lab keeps the ones that are used most on the graphics card, the next ones in as much RAM as you allow, and reads the others from the SSD while it computes.
 
-This is an early version. **It has no GPU support yet**, so if a model fits in your memory, llama.cpp is faster.
+This is an early version. **The GPU part has never run on a real card**: its programs were compiled by NVIDIA's compiler for the RTX 50 series and give the right numbers on a pretended card, but its speed is unknown. On the processor alone, llama.cpp is faster if a model fits in memory.
 
 ## Compared with llama.cpp
 
@@ -23,7 +23,7 @@ The model has random weights in the shape of a real one, because no real one cou
 
 ## Use it
 
-You need Linux, or Windows with WSL2, a processor with AVX2, and [Blood 0.0.28](https://github.com/anomalyco/blood/releases). Native Windows and macOS are untested.
+You need Linux or Windows, a processor with AVX2, and [Blood 0.0.28](https://github.com/anomalyco/blood/releases). For the GPU, an NVIDIA card (RTX 30 or newer) with its usual driver is enough: no CUDA toolkit.
 
 ```sh
 blood build --lto=thin -o llm-lab
@@ -41,11 +41,22 @@ blood build --lto=thin -o llm-lab
 | `--temp T`, `--seed N` | Randomness (0: always the most likely token) |
 | `--ram MB` | Memory for experts (4096) |
 | `--warm` | Fill that memory before the first token |
-| `--context-ram MB` | Memory for the context (2048) |
+| `--gpu` | Use the NVIDIA card |
+| `--gpu-ram MB` | Memory to use on it (nearly all that is free) |
+| `--context N` | Tokens that the context on the GPU can hold (8192) |
+| `--context-ram MB` | Memory for the context without a GPU (2048) |
 | `--context-file FILE` | Where older parts of the context go when they need more than that |
 | `--context-bits 8` or `16` | Precision of the context (8) |
 | `--guess N` | Try up to N words that followed the same words earlier; good for code and quotes (0) |
 | `--times` | Say where the time went |
+
+`./llm-lab check model.llm` compares your GPU with your processor on any packed model, such as the small one in `models`.
+
+### Try it on Windows
+
+The release has `llm-lab-windows.zip` with the program and `essai.bat`, which checks the card, downloads a real model, and writes the speed to `resultat.txt`.
+
+### WSL2
 
 WSL2 gets half of the computer's RAM unless you raise `memory` in `.wslconfig`. Keep the model inside WSL's own disk, since `/mnt/c` is slow.
 
@@ -61,6 +72,9 @@ Other files are refused with a reason.
 ## Limits
 
 - A long context works with little RAM, but no context is endless: every token looks at all earlier ones, so each gets slower to write, and a model gets worse beyond the length it was trained for.
+- With `--gpu` the context stays on the card, and ends when `--context` is full.
+- With some experts on the GPU and others on the processor, the last digits depend on which is where, because the processor rounds to 8 bits. The GPU doesn't round.
+- Dense models must fit the card with `--gpu`.
 - Models with experts gain from a small memory. Dense models have to fit in RAM.
 - An SSD wears from writing, not reading. Only `--context-file` writes to it.
 
@@ -68,6 +82,7 @@ Other files are refused with a reason.
 
 - `blood test --engine native`: kernels, cache and context against slow and simple versions.
 - `tools/compare.py`: scores against llama.cpp's on eight small models. With F32 and F16 they differ by less than 0.1%, and the best token is always the same. With 4 and 8 bits they differ by 1 to 3%, since both engines round differently, and the best token is the same for 96 to 100%.
+- `gpu/fake_cuda.c` stands in for NVIDIA's driver and runs the GPU's programs on the processor. There, the GPU part is within 0.02% of exact arithmetic (`tools/widen.py` makes the exact model), in any order of the threads.
 - `tools/check_tokens.py`: 12,192 texts are split exactly like llama.cpp does it.
 - `tools/check_limits.py`: little memory gives the same bytes as a lot of it.
 

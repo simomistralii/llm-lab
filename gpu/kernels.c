@@ -52,26 +52,28 @@ INLINE float exp1(float v) {
 
 // ---- Products of a packed matrix and vectors. See src/kern.blood for the formats.
 //
-// One thread makes one row of one result. `job` says which vector: with `jobs`, three addresses for each job (matrix, vector,
-// result), else vector `job` of `x` and result `job` of `y`, `stride` numbers apart. A job without a matrix is skipped.
+// One thread makes one row of one result. `job` says which vector: with `jobs`, four numbers for each job (the addresses of the
+// matrix, the vector and the result, and how many rows), else vector `job` of `x` and result `job` of `y`, `stride` numbers apart.
+// A job without a matrix is skipped. With `more`, the result is added to what is there.
 
-#define PRODUCT(name)                                                                                                \
-    KERNEL(name, const G u64 *jobs, const G u8 *w, const G float *x, G float *y, u64 rows, u64 cols, u64 stride) {           \
+#define PRODUCT(name)                                                                                                       \
+    KERNEL(name, const G u64 *jobs, const G u8 *w, const G float *x, G float *y, u64 rows, u64 cols, u64 stride, u64 more) { \
         u64 row = THREAD, job = JOB;                                                                                       \
-        if (row >= rows) return;                                                                                           \
         if (jobs) {                                                                                                        \
-            w = (const G u8 *)jobs[job * 3];                                                                               \
-            x = (const G float *)jobs[job * 3 + 1];                                                                        \
-            y = (G float *)jobs[job * 3 + 2];                                                                              \
+            w = (const G u8 *)jobs[job * 4];                                                                               \
+            x = (const G float *)jobs[job * 4 + 1];                                                                        \
+            y = (G float *)jobs[job * 4 + 2];                                                                              \
+            rows = jobs[job * 4 + 3];                                                                                      \
             if (!w) return;                                                                                                \
         } else {                                                                                                           \
             x += job * cols;                                                                                               \
             y += job * stride;                                                                                             \
         }                                                                                                                  \
+        if (row >= rows) return;                                                                                           \
         u64 r = row % 8, g = row / 8;                                                                                      \
         float tot = 0.0f;
 #define END                                                                                                                \
-        y[row] = tot;                                                                                                      \
+        y[row] = more ? y[row] + tot : tot;                                                                                \
     }
 
 // The 8 weights that a row has in one 32-bit word, times their numbers.
@@ -243,6 +245,15 @@ KERNEL(norm, const G float *x, const G float *part, const G float *w, G float *y
     y[i] = x[i] * (1.0f / __builtin_sqrtf(s / (float)cols + (float)eps)) * w[i % cols];
 }
 
+// The same for short rows, where each thread can afford to add up the squares itself.
+KERNEL(short_norm, const G float *x, const G float *w, G float *y, u64 rows, u64 cols, double eps) {
+    u64 i = THREAD, row = i / cols;
+    if (row >= rows) return;
+    float s = 0.0f;
+    for (u64 c = 0; c < cols; c++) s = fma1(x[row * cols + c], x[row * cols + c], s);
+    y[i] = x[i] * (1.0f / __builtin_sqrtf(s / (float)cols + (float)eps)) * w[i % cols];
+}
+
 // ---- Attention.
 
 // Turns pair `j` of `half` at x by the angle whose cosine and sine are in cs.
@@ -370,12 +381,14 @@ KERNEL(plan, const G u32 *ids, const G u64 *table, const G float *x, const G flo
     u64 i = THREAD;
     if (i >= n * used) return;
     u64 w = table[ids[i]];
-    in[i * 3] = w;
-    in[i * 3 + 1] = (u64)(x + i / used * embd);
-    in[i * 3 + 2] = (u64)(both + i * ff * 2);
-    down[i * 3] = w ? w + half : 0;
-    down[i * 3 + 1] = (u64)(mid + i * ff);
-    down[i * 3 + 2] = (u64)(parts + i * embd);
+    in[i * 4] = w;
+    in[i * 4 + 1] = (u64)(x + i / used * embd);
+    in[i * 4 + 2] = (u64)(both + i * ff * 2);
+    in[i * 4 + 3] = ff * 2;
+    down[i * 4] = w ? w + half : 0;
+    down[i * 4 + 1] = (u64)(mid + i * ff);
+    down[i * 4 + 2] = (u64)(parts + i * embd);
+    down[i * 4 + 3] = embd;
 }
 
 // The gate times the other branch, for `rows` rows of `both`, each of which has the gate first.
@@ -400,7 +413,7 @@ KERNEL(gather, const G float *parts, const G float *by, const G u32 *ids, const 
     if (t >= n) return;
     float s = 0.0f;
     for (u64 k = 0; k < used; k++) {
-        if (!jobs[(t * used + k) * 3]) continue;
+        if (!jobs[(t * used + k) * 4]) continue;
         float v = parts[(t * used + k) * embd + j];
         if (bias) v += bias[ids[t * used + k] * embd + j];
         s = fma1(by[t * used + k], v, s);

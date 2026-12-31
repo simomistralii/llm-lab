@@ -17,7 +17,7 @@ Nothing on this page was measured on that laptop.
 
 ## Choices
 
-**One file, laid out for reading.** `pack` turns a GGUF into a file where all three matrices of an expert are side by side and start at a multiple of 4,096 bytes, so an expert is one direct read. Weights keep their exact values; only their order changes.
+**One file, laid out for reading.** `pack` turns a GGUF into a file where all three matrices of an expert are side by side and start at a multiple of 4,096 bytes, so an expert is one read. Weights keep their exact values; only their order changes.
 
 **Rows in groups of eight.** Each 32-bit lane of a vector register belongs to one row. A kernel reads the weights in one forward stream and never adds lanes together. The cost is that it only uses 16-bit multiply-adds, because Blood 0.0.28 has no exact 8-bit one for processors with AVX-VNNI but without AVX-512. That is why long prompts are read more slowly than by llama.cpp.
 
@@ -30,6 +30,20 @@ Nothing on this page was measured on that laptop.
 **Context in pieces.** Keys and values are stored in 8 or 16 bits, in pieces of 256 tokens. When they pass the limit, the oldest move to a file and are read back for every token. This makes a long context possible with little RAM, but not free: each token still looks at all earlier ones, so the time per token grows with the context. No engine has an endless context, and a model is only trained up to a certain length (131,072 tokens for gpt-oss).
 
 **Guesses from the text.** With `--guess`, the words that followed the same words earlier are tried as a batch. It helps with code and quotes, and costs time elsewhere, so it is off by default.
+
+## The GPU
+
+**No toolkit.** `gpu/kernels.c` is compiled by Clang to PTX, which is part of the program. NVIDIA's driver compiles it for the card. The driver is looked for when `--gpu` is given, and is the only foreign code that is called.
+
+**The same bytes everywhere.** The card gets the packed weights as they are in the file, so an expert moves between SSD, RAM and card without any work. A thread computes one row, and asks for 256 columns of weights before it needs the first, because the card's memory takes long to answer.
+
+**Every thread works alone.** There are no barriers, shared memory or atomics. That costs a few more programs per layer, but the same source runs on a processor, so everything can be tested without a card: `gpu/fake_cuda.c` has the driver's functions, ends the program when a thread leaves its memory, and can run threads backwards.
+
+**Three places for experts.** The card starts with the same number of experts of each layer. In a layer that has all of its experts there, nothing waits. Otherwise the processor reads which experts were picked, computes the missing ones from RAM or the SSD while the card computes its own, and sends back one sum. After that, the hottest missing expert changes places with the coldest one on the card if it was used twice as much.
+
+**Not rounded.** The card multiplies with 32-bit vectors, so it is closer to exact arithmetic than the 8-bit vectors of llama.cpp's processor code and of ours.
+
+What is known: NVIDIA's `ptxas` 12.9 accepts all programs for the RTX 50 series (`sm_120`), and on the pretended card the scores are within 0.02% of exact arithmetic for all weight formats. What isn't: whether it runs on a real card, and how fast.
 
 ## Measured
 
@@ -61,8 +75,8 @@ A model with random weights has no real favourites among its experts, so hit rat
 
 | gpt-oss-120b | Experts equally likely | 90% of reads without the SSD |
 | --- | ---: | ---: |
-| As it is now: processor, 27 GB of RAM for experts | 4.5 tokens/s | 16 tokens/s |
-| With a GPU: 19 GB of video memory and 22 GB of RAM | 7.5 tokens/s | 21 tokens/s |
+| Processor only, 27 GB of RAM for experts | 4.5 tokens/s | 16 tokens/s |
+| With `--gpu`: 19 GB of video memory and 22 GB of RAM | 7.5 tokens/s | 21 tokens/s |
 | The same with 96 GB of RAM | 55 tokens/s | 88 tokens/s if 60% hit video memory |
 
 These are upper limits. GLM-5.2 with 744 billion weights in 2 bits stays at 1 token per second or less.
@@ -83,7 +97,7 @@ With 32 GB of RAM, 100 tokens per second with a 120B model is out of reach: 2.5%
 
 ## Not done yet
 
-- **GPU.** There is none on the machine where this was written, so a CUDA backend could be written but not run there. It is what the laptop needs most.
+- **A run on a real GPU**, and the tuning that follows from it.
 - Real models. Hugging Face couldn't be reached from there, so all comparisons use small models with random weights and one small model trained for this repository.
 - 3-bit and 2-bit formats, and architectures other than those in the README.
 

@@ -53,7 +53,7 @@ if errorlevel 1 (
 echo.
 echo  5. Essai
 echo --- %NAME%>> "%LOG%"
-llm-lab.exe run "%NAME%.llm" --gpu --ram %RAM% --times -n 300 -p "Explique en quelques phrases pourquoi le ciel est bleu." 2>&1 | powershell -NoProfile -Command "$input | Tee-Object -FilePath '%LOG%' -Append"
+llm-lab.exe run "%NAME%.llm" --gpu --ram %RAM% --warm --times -n 300 -p "Explique en quelques phrases pourquoi le ciel est bleu." 2>&1 | powershell -NoProfile -Command "$input | Tee-Object -FilePath '%LOG%' -Append"
 echo.
 echo  Fini. Envoie le fichier %LOG% : la ligne "reply" donne la vitesse.
 echo  Tu peux supprimer %NAME%.gguf, seul %NAME%.llm sert encore.

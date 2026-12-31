@@ -44,7 +44,8 @@ jobs:
           cc -O2 -mavx2 -mfma -mf16c -fopenmp -shared -fPIC -o fake/libcuda.so.1 gpu/fake_cuda.c -lm
           export LD_LIBRARY_PATH=$PWD/fake
           ./llm-lab check tiny.llm
-          ./llm-lab run tiny.llm --raw -p "ROMEO:" -n 60 --gpu --context 1024 --gpu-ram 76 --times
+          FAKE_CUDA_BACKWARD=1 ./llm-lab check tiny.llm
+          ./llm-lab run tiny.llm --raw -p "ROMEO:" -n 60 --gpu --context 1024 --gpu-ram 78 --times
 
   windows:
     runs-on: windows-latest
@@ -77,7 +78,7 @@ jobs:
         run: |
           clang -O2 -mavx2 -mfma -mf16c -shared -o nvcuda.dll gpu/fake_cuda.c
           ./llm-lab.exe check tiny.llm
-          ./llm-lab.exe run tiny.llm --raw -p "ROMEO:" -n 60 --gpu --context 1024 --gpu-ram 76 --times
+          ./llm-lab.exe run tiny.llm --raw -p "ROMEO:" -n 60 --gpu --context 1024 --gpu-ram 78 --times
           rm nvcuda.dll
       - name: Put the trial together
         run: |
