@@ -1,10 +1,12 @@
 /// Text to tokens and back: byte-level BPE with the word rules of GPT-2, Llama 3, Qwen and GPT-4o.
 namespace llmlab.tokenizer
 
-@derive(Copy, Eq) enum Rules { Gpt2, Llama3, Qwen, O200k }
+@derive(Copy, Eq) enum Rules { Gpt2, Llama3, Qwen, Qwen35, O200k }
 
 pub struct Tokenizer {
     rules: Rules,
+    /// Whether a word that is a token stays whole even if no merge makes it.
+    whole_words: bool,
     ends: std.bytes.Bytes,
     texts: std.bytes.Bytes,
     kinds: std.bytes.Bytes,
@@ -35,6 +37,7 @@ pub fn load(fd: std.os.Fd, v: llmlab.pack.Vocab) -> Tokenizer needs { std.sys.Fs
         "gpt-2" | "" | "default" => .Gpt2,
         "llama-bpe" | "llama3" | "llama-v3" | "smaug-bpe" => .Llama3,
         "qwen2" | "deepseek-r1-qwen" => .Qwen,
+        "qwen35" | "qwen4" => .Qwen35,
         "gpt-4o" | "llama4" => .O200k,
         _ => fail llmlab.pack.Problem { message: "the word rules ${v.pre} of this tokenizer aren't supported yet" },
     }
@@ -45,7 +48,7 @@ pub fn load(fd: std.os.Fd, v: llmlab.pack.Vocab) -> Tokenizer needs { std.sys.Fs
     let chat: Chat = if form.contains("<|im_start|>") { .ChatMl } else if form.contains("<|start_header_id|>") { .Llama3 }
         else if form.contains("<|start|>") && form.contains("<|channel|>") { .Harmony } else { .Plain }
     let t = Tokenizer {
-        rules, ends: llmlab.pack.read(fd, v.ends.at, v.ends.len)?, texts: llmlab.pack.read(fd, v.texts.at, v.texts.len)?,
+        rules, whole_words: rules == .Llama3 || v.pre == "qwen4", ends: llmlab.pack.read(fd, v.ends.at, v.ends.len)?, texts: llmlab.pack.read(fd, v.texts.at, v.texts.len)?,
         kinds: move kinds, singles: llmlab.pack.read(fd, v.singles.at, v.singles.len)?, merges: llmlab.pack.read(fd, v.merges.at, v.merges.len)?,
         words: llmlab.pack.read(fd, v.words.at, v.words.len)?,
         special: move special, bos: v.bos, eos: v.eos, eot: v.eot, add_bos: v.add_bos, chat,
@@ -208,6 +211,12 @@ fn Chars.word(s: Chars, r: Rules, i: u64) -> u64 {
             n = if ups > 0 { ups + 1 } else { s.many(i) { k => upper(k) } }
         }
         if n > 0 { return n + s.contraction(i + n, true) }
+    } else if r == .Qwen35 {
+        // Marks belong to words here, and one can also be the character before a word.
+        let with = if lead { s.many(i + 1) { k => letter(k) || k == llmlab.unicode.MARK } } else { 0 }
+        if with > 0 { return with + 1 }
+        let n = s.many(i) { k => letter(k) || k == llmlab.unicode.MARK }
+        if n > 0 { return n }
     } else {
         let from = if lead { i + 1 } else { i }
         let n = s.many(from) { k => letter(k) }
@@ -219,10 +228,10 @@ fn Chars.word(s: Chars, r: Rules, i: u64) -> u64 {
         let n = s.many(from) { k => k == llmlab.unicode.NUMBER }
         if n > 0 { return n + from - i }
     } else if k == llmlab.unicode.NUMBER {
-        return if r == .Qwen { 1 } else { std.num.min(3, s.many(i) { k => k == llmlab.unicode.NUMBER }) }
+        return if r == .Qwen || r == .Qwen35 { 1 } else { std.num.min(3, s.many(i) { k => k == llmlab.unicode.NUMBER }) }
     }
     let from = if space { i + 1 } else { i }
-    let n = s.many(from) { k => k != llmlab.unicode.SPACE && !letter(k) && k != llmlab.unicode.NUMBER }
+    let n = s.many(from) { k => k != llmlab.unicode.SPACE && !letter(k) && k != llmlab.unicode.NUMBER && !(r == .Qwen35 && k == llmlab.unicode.MARK) }
     if n > 0 {
         let all = n + from - i
         return if r == .Gpt2 { all } else { all + s.breaks(i + all, r == .O200k) }
@@ -263,8 +272,8 @@ fn Tokenizer.whole(t: Tokenizer, word: [u8]) -> Option<u32> {
 }
 
 fn Tokenizer.merge(t: Tokenizer, word: [u8], mut out: Vec<u32>) {
-    // Llama 3 has words that no merge makes.
-    if t.rules == .Llama3 { if t.whole(word) is .Some(id) { out.push(id); return } }
+    // Llama 3 and Qwen4 have words that no merge makes.
+    if t.whole_words { if t.whole(word) is .Some(id) { out.push(id); return } }
     let ids: Vec<u32> = []
     for b in word {
         let id = u32_at(t.singles.view_of(), b.to_u64())

@@ -49,7 +49,7 @@ def random_text():
 
 
 bad = 0
-for source, pre in (("gpt-2", "gpt-2"), ("llama-bpe", "llama-bpe"), ("qwen2", "qwen2"), ("gpt-2", "gpt-4o")):
+for source, pre in (("gpt-2", "gpt-2"), ("llama-bpe", "llama-bpe"), ("qwen2", "qwen2"), ("qwen35", "qwen35"), ("qwen35", "qwen4"), ("gpt-2", "gpt-4o")):
     base = os.path.join(llama, "models", f"ggml-vocab-{source}.gguf")
     path = os.path.join(work, f"vocab-{pre}.gguf")
     vocab_model(base, pre, path)
