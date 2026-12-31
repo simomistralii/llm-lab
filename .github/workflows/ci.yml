@@ -2,7 +2,6 @@ name: ci
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
 permissions:
   contents: read
@@ -49,8 +48,6 @@ jobs:
 
   windows:
     runs-on: windows-latest
-    permissions:
-      contents: write
     env:
       BLOOD_VERSION: 0.0.28
     defaults:
@@ -83,7 +80,6 @@ jobs:
         run: |
           New-Item -ItemType Directory llm-lab-windows | Out-Null
           Copy-Item llm-lab.exe, tiny.llm, windows/essai.bat, LICENSE, THIRD-PARTY-NOTICES.md llm-lab-windows
-          Compress-Archive llm-lab-windows llm-lab-windows.zip
       - name: The trial runs, on the pretended GPU
         shell: cmd
         env:
@@ -100,8 +96,3 @@ jobs:
         with:
           name: llm-lab-windows
           path: llm-lab-windows
-      - name: Publish the release
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME llm-lab-windows.zip --title $env:GITHUB_REF_NAME --generate-notes

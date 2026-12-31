@@ -54,7 +54,7 @@ blood build --lto=thin -o llm-lab
 
 ### Try it on Windows
 
-The release has `llm-lab-windows.zip` with the program and `essai.bat`, which checks the card, downloads a real model, and writes the speed to `resultat.txt`.
+Every green run under [Actions](https://github.com/simomistralii/llm-lab/actions) has `llm-lab-windows` at the bottom of its page: a zip with the program and `essai.bat`, which checks the card, downloads a real model, and writes the speed to `resultat.txt`.
 
 ### WSL2
 
