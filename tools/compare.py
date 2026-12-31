@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Compares the engine's logits with llama.cpp's on the models of make_models.py.
 
-usage: python3 tools/compare.py LLM_LAB REF_LOGITS MODEL_DIR
+Fails when a score is further off than rounding explains, or when the best token differs more often than rounding explains.
+
+usage: python3 tools/compare.py LLM_LAB REF_LOGITS MODEL_DIR [OPTIONS OF LLM_LAB]
 """
 import glob, os, subprocess, sys
 import numpy as np
@@ -14,7 +16,7 @@ for path in sorted(glob.glob(os.path.join(folder, "*.gguf"))):
     packed = path[:-5] + ".llm"
     subprocess.run([lab, "pack", path, packed], check=True, stderr=subprocess.DEVNULL)
     ids = ",".join(str(x) for x in rng.integers(0, 500, 90))
-    want = np.frombuffer(subprocess.run([ref, path, ids, "one"], check=True, stdout=subprocess.PIPE).stdout, np.float32).reshape(90, -1)
+    want = np.frombuffer(subprocess.run([ref, path, ids, "one"], check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout, np.float32).reshape(90, -1)
     line = os.path.basename(path)[:-5].ljust(16)
     for name, args in (("one by one", ["--batch", "1"]), ("batches of 37", ["--batch", "37"])):
         r = subprocess.run([lab, "logits", packed, "--tokens", ids, "--context-bits", "16", "--ram", "64", *args, *extra], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -26,7 +28,9 @@ for path in sorted(glob.glob(os.path.join(folder, "*.gguf"))):
         err = np.sqrt(((got - want) ** 2).mean() / want.var())
         same = (got.argmax(1) == want.argmax(1)).mean()
         line += f"  {name}: error {err:.1e}, same best token {same:.0%}"
-        if err > (2e-3 if "f32" in path or "f16" in path else 5e-2):
+        exact = "f32" in path or "f16" in path
+        if not (err <= (2e-3 if exact else 5e-2) and same >= (1 if exact else 0.9)):
             bad += 1
+            line += " TOO FAR"
     print(line)
 sys.exit(bad > 0)

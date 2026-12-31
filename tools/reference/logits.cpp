@@ -3,6 +3,7 @@
 // one: a token at a time, all: as one batch. mapped: use the weights where the file is mapped, without a rearranged copy.
 // Says on stderr how long the tokens took, without loading.
 #include "llama.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +30,7 @@ int main(int argc, char ** argv) {
     llama_context * c = llama_init_from_model(m, cp);
     const int nv = llama_vocab_n_tokens(llama_model_get_vocab(m));
     const int64_t t0 = llama_time_us();
+    std::vector<double> passes;
     llama_batch b = llama_batch_init(ids.size(), 0, 1);
     for (size_t i = 0; i < ids.size();) {
         b.n_tokens = 0;
@@ -37,9 +39,14 @@ int main(int argc, char ** argv) {
             const int k = b.n_tokens++;
             b.token[k] = ids[i]; b.pos[k] = i; b.n_seq_id[k] = 1; b.seq_id[k][0] = 0; b.logits[k] = 1;
         }
+        const int64_t start = llama_time_us();
         if (llama_decode(c, b)) { fprintf(stderr, "decode failed\n"); return 1; }
+        passes.push_back((llama_time_us() - start) / 1e3);
         for (int k = 0; k < b.n_tokens; k++) fwrite(llama_get_logits_ith(c, k), sizeof(float), nv, stdout);
     }
-    fprintf(stderr, "%zu tokens in %.2f s\n", ids.size(), (llama_time_us() - t0) / 1e6);
+    const double took = (llama_time_us() - t0) / 1e3;
+    std::sort(passes.begin(), passes.end());
+    const size_t n = passes.size();
+    fprintf(stderr, "%zu tokens in %.0f ms; a pass took %.1f ms in the middle, %.1f ms at 95%%, %.1f ms at most\n", ids.size(), took, passes[n / 2], passes[n * 95 / 100], passes[n - 1]);
     return 0;
 }

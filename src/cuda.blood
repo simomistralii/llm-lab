@@ -15,6 +15,7 @@ pub shareable extern service Unix {
 pub shareable extern service Win {
     fn open(path: std.ffi.CStr) -> u64 = "LoadLibraryA";
     fn find(library: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    fn memory(mut status: llmlab.main.MemoryStatus) -> i32 = "GlobalMemoryStatusEx";
 }
 
 /// How to call the driver's functions by address. Each returns 0 or the number of an error.

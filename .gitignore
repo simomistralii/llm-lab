@@ -9,3 +9,5 @@ __pycache__/
 *.dll
 *.exe
 /fake/
+/build/
+/old/

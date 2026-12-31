@@ -49,7 +49,7 @@ What is known: NVIDIA's `ptxas` 12.9 accepts all programs for the RTX 50 series 
 
 All of this was measured on a cloud machine with 4 virtual cores of a 2.3 GHz Xeon, 15 GB of RAM and a disk that reads 3.7 to 4.1 GB/s, with a 24-layer model in the shape of Qwen3-30B-A3B with random weights (Q4_K, 8.2 GiB) made by `tools/make_large.py`. llama.cpp is `9bee005`, built for the same machine. The machine is shared and its speed varies by a fifth between runs.
 
-Little memory, 40 given tokens one at a time. The limit is the kernel's and includes the page cache. llama.cpp uses the weights where they are mapped, since a rearranged copy wouldn't fit. From `tools/compare_memory.py`:
+Little memory, 40 given tokens one at a time. The limit is the kernel's and includes the page cache. llama.cpp uses the weights where they are mapped, since a rearranged copy wouldn't fit. Made with the script that `tools/bench.py` replaced, which measures the same way:
 
 | Memory | llama.cpp | llm-lab | Difference |
 | ---: | ---: | ---: | --- |
@@ -99,7 +99,8 @@ With 32 GB of RAM, 100 tokens per second with a 120B model is out of reach: 2.5%
 
 - **A run on a real GPU**, and the tuning that follows from it.
 - Real models. Hugging Face couldn't be reached from there, so all comparisons use small models with random weights and one small model trained for this repository.
-- 3-bit and 2-bit formats, and architectures other than those in the README.
+- Q5_K, Q3_K and Q2_K, files in several parts, the longer positions of Llama 3.1, and architectures other than those in the README.
+- A kernel for AVX-VNNI. It needs an exact 8-bit multiply-add, which Blood 0.0.28 only has for AVX-512, and a way to choose kernels while the program runs, which Blood doesn't have. Until then the build decides: AVX2 by default, or any x86-64 processor with `BLOOD_CPU=x86-64`.
 
 ## Sources
 

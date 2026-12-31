@@ -78,7 +78,7 @@ needs { std.sys.Fs } fails { std.sys.IoError, llmlab.pack.Problem } {
     move out
 }
 
-pub fn open(path: str) -> Model needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem } {
+pub fn open(path: str) -> Model needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
     let l = Loader { fd: std.sys.Fs.open(path, .Read)?, head: llmlab.pack.Header.empty(), resident: 0 }
     errdefer l.close()
     l.head = llmlab.pack.open_header(l.fd)?
@@ -152,7 +152,7 @@ fn yarn_corner(c: llmlab.pack.Config, beta: f64) -> f64 {
 }
 
 /// Where the time went, in nanoseconds.
-@derive(Copy) pub struct Times { attention: u64, network: u64, waiting: u64, output: u64 }
+@derive(Copy) pub struct Times { attention: u64, network: u64, waiting: u64, reading: u64, output: u64 }
 
 /// Scratch memory of the matrix products.
 pub struct Work { act: llmlab.kern.Act, tmp: Vec<f32>, jobs: Vec<Job>, parts: Vec<Part> }
@@ -224,7 +224,7 @@ pub fn Model.session(m: Model, l: Limits, move spill: Option<std.os.Fd>) -> Sess
     }
     Session {
         kv: move kv, cache: llmlab.cache.Cache.new(c.layers * c.experts, slots, l.half_life), spare: [], per_round: round, spill: move spill,
-        times: Times { attention: 0, network: 0, waiting: 0, output: 0 }, work: Work { act: llmlab.kern.Act.new(), tmp: [], jobs: [], parts: [] }, tracing: false, trace: [],
+        times: Times { attention: 0, network: 0, waiting: 0, reading: 0, output: 0 }, work: Work { act: llmlab.kern.Act.new(), tmp: [], jobs: [], parts: [] }, tracing: false, trace: [],
     }
 }
 
@@ -232,6 +232,9 @@ pub fn Session.close(move s: Session) needs { std.sys.Fs } {
     let Session { spill, .. } = move s
     if move spill is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
 }
+
+/// Bytes of all experts together.
+pub fn Model.expert_bytes(m: Model) -> u64 { m.head.stride() * m.head.config.experts * m.head.config.layers }
 
 fn times(w: Weights, x: [f32], mut s: Session) -> Vec<f32> needs { std.tasks.Tasks } {
     let out: Vec<f32> = []
@@ -334,6 +337,9 @@ needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Probl
     }
     s.kv.len += n
     if s.spill is .Some(fd) { s.kv.spill(fd)? }
+    else if s.kv.memory() > s.kv.limit {
+        fail llmlab.pack.Problem { message: "the context needs more than ${s.kv.limit / 1048576} MB after ${s.kv.len} tokens: allow more with --context-ram, or name a file for older parts with --context-file" }
+    }
     let t = std.perf.now_ns()
     let x = norms(if all { h.view_of() } else { h.view_of()[(n - 1) * e..n * e] }, m.norm, eps)
     let out = times(m.output, x, mut s)
@@ -520,11 +526,16 @@ needs { std.sys.Fs, std.tasks.Tasks } fails { llmlab.pack.Problem } {
             // The lock only lends the buffers to the thread that reads: nobody else asks for them until it is done.
             let lent = std.sync.Mutex.new(move loads)
             let fine = scope {
-                let job = fork { lent.with { mut v => fetch(m.fd, ex, mut v) } }
+                let job = fork {
+                    let from = std.perf.now_ns()
+                    let ok = lent.with { mut v => fetch(m.fd, ex, mut v) }
+                    (ok, std.perf.now_ns() - from)
+                }
                 m.use_all(mut s, l, turn_no == 0, here, ready, uses, x, mut parts)
                 let t = std.perf.now_ns()
-                let ok = move job.join_ok()
+                let (ok, took) = move job.join_ok()
                 s.times.waiting += std.perf.now_ns() - t
+                s.times.reading += took
                 ok
             }
             read = std.sync.Mutex.into_inner(move lent)

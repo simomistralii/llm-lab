@@ -37,6 +37,15 @@ jobs:
           ./llm-lab run tiny.llm --raw -p "ROMEO:" -n 900 --guess 8 > guess.txt
           cmp full.txt little.txt
           cmp full.txt guess.txt
+      - name: Mistakes get a message that says what is wrong
+        run: python3 tools/check_messages.py ./llm-lab models/tiny-shakespeare-moe-Q4_0.gguf
+      - name: Damaged files get a message, never a crash
+        run: python3 tools/fuzz.py ./llm-lab models/tiny-shakespeare-moe-Q4_0.gguf 600 ${{ github.run_number }}
+      - name: A build for processors without AVX2 has no AVX and writes the same text
+        run: |
+          BLOOD_CPU=x86-64 blood build --lto=thin -o old/llm-lab
+          if objdump -d old/llm-lab | grep -q '%[yz]mm'; then echo "it uses AVX"; exit 1; fi
+          ./old/llm-lab run tiny.llm --raw -p "ROMEO:" -n 60 | diff - models/tiny-shakespeare-reply.txt
       - name: The GPU part gives the same scores, on a pretended GPU
         run: |
           mkdir fake
@@ -45,6 +54,36 @@ jobs:
           ./llm-lab check tiny.llm
           FAKE_CUDA_BACKWARD=1 ./llm-lab check tiny.llm
           ./llm-lab run tiny.llm --raw -p "ROMEO:" -n 60 --gpu --context 1024 --gpu-ram 78 --times
+
+  against-llama-cpp:
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_VERSION: 0.0.28
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood build --lto=thin -o llm-lab
+      - name: Keep the build of llama.cpp
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/against-llama/llama.cpp
+            build/against-llama/ref-logits
+            build/against-llama/ref-tokens
+          key: llama-cpp-${{ hashFiles('tools/against_llama.sh', 'tools/reference/*.cpp') }}
+      - name: Scores, tokens and memory limits against llama.cpp
+        run: |
+          sudo apt-get install -y --no-install-recommends python3-numpy >/dev/null
+          /usr/bin/python3 -c "import numpy; print('numpy', numpy.__version__)"
+          PATH=/usr/bin:$PATH sh tools/against_llama.sh
+      - name: The speed comparison runs (these small numbers mean nothing)
+        run: |
+          cp models/tiny-shakespeare-moe-Q4_0.gguf small.gguf
+          sudo python3 tools/bench.py ./llm-lab build/against-llama/ref-logits small.gguf --ram 2 100 --limit 0 100
 
   windows:
     runs-on: windows-latest
@@ -70,6 +109,11 @@ jobs:
           ./llm-lab.exe run tiny.llm --raw -p "ROMEO:" -n 900 > full.txt
           ./llm-lab.exe run tiny.llm --raw -p "ROMEO:" -n 900 --ram 1 --context-ram 0 --context-file context.tmp > little.txt
           cmp full.txt little.txt
+      - name: Mistakes and damaged files get a message
+        shell: bash
+        run: |
+          python tools/check_messages.py ./llm-lab.exe models/tiny-shakespeare-moe-Q4_0.gguf
+          python tools/fuzz.py ./llm-lab.exe models/tiny-shakespeare-moe-Q4_0.gguf 200 ${{ github.run_number }}
       - name: The GPU part gives the same scores, on a pretended GPU
         shell: bash
         run: |

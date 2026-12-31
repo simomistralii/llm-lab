@@ -4,7 +4,15 @@ Runs large language models that don't fit in memory. It is written from scratch 
 
 A mixture-of-experts model only uses a few of its experts for each token. llm-lab keeps the ones that are used most on the graphics card, the next ones in as much RAM as you allow, and reads the others from the SSD while it computes.
 
-This is an early version. **The GPU part has never run on a real card**: its programs were compiled by NVIDIA's compiler for the RTX 50 series and give the right numbers on a pretended card, but its speed is unknown. On the processor alone, llama.cpp is faster if a model fits in memory.
+## State
+
+| Part | State |
+| --- | --- |
+| Processor, Linux and Windows | Works. Checked against llama.cpp for every change |
+| NVIDIA card (`--gpu`) | **Experimental: it has never run on a real card.** NVIDIA's compiler accepts its programs for the RTX 50 series and they give the right numbers on a pretended card. Whether they run on yours, and how fast, is unknown |
+| Large real models | Not tried yet. The checks use small models and one of 8.2 GiB with random weights |
+
+This is an early version, written in a language that is itself early. If a model fits in your memory, llama.cpp is faster today.
 
 ## Compared with llama.cpp
 
@@ -23,32 +31,65 @@ The model has random weights in the shape of a real one, because no real one cou
 
 ## Use it
 
-You need Linux or Windows, a processor with AVX2, and [Blood 0.0.28](https://github.com/anomalyco/blood/releases). For the GPU, an NVIDIA card (RTX 30 or newer) with its usual driver is enough: no CUDA toolkit.
+| | What you need |
+| --- | --- |
+| System | Linux or Windows, 64 bits |
+| Processor | x86-64 with AVX2, FMA and F16C: Intel from 2013 (Haswell), AMD from 2017 (Zen). Older ones work with a slower build, see below |
+| RAM | The weights that every token uses, plus `--ram` for experts and `--context-ram` for the context. A dense model has to fit whole. `run` stops with a message if weights and experts together are more than the computer has |
+| Disk | Room for the model twice while packing, once after. An NVMe SSD if the model is larger than your RAM |
+| GPU | Not needed. For `--gpu`: an NVIDIA card, RTX 30 or newer, with its usual driver. No CUDA toolkit |
+| To build | [Blood 0.0.28](https://github.com/anomalyco/blood/releases), that version exactly |
 
 ```sh
 blood build --lto=thin -o llm-lab
-./llm-lab pack model.gguf model.llm
-./llm-lab run model.llm -p "Why is the sky blue?" --ram 20000
+```
+
+For a processor without AVX2, put `BLOOD_CPU=x86-64` in front. That build gives the same text, slower.
+
+A first try with a small real model, Qwen3 0.6B (639 MB):
+
+```sh
+curl -LO https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
+./llm-lab pack Qwen3-0.6B-Q8_0.gguf qwen.llm
+./llm-lab run qwen.llm -p "Why is the sky blue?" --times
+```
+
+Without a download, `models` has a tiny model that writes nonsense in the style of Shakespeare. The checks use it:
+
+```sh
+./llm-lab pack models/tiny-shakespeare-moe-Q4_0.gguf tiny.llm
+./llm-lab run tiny.llm --raw -p "ROMEO:" -n 60
+```
+
+A mixture of experts, larger than memory, is what llm-lab is for. Give it the RAM that you can spare:
+
+```sh
+./llm-lab run gpt-oss-120b.llm -p "Why is the sky blue?" --ram 20000 --warm
 ```
 
 `pack` moves the weights into an order that suits the processor and the SSD, without changing their values. It needs as much disk space as the model. `--lto=thin` matters: without it the kernels are half as fast.
 
-| Option | Meaning |
-| --- | --- |
-| `-p TEXT`, `-f FILE` | The prompt |
-| `--raw` | Continue the prompt instead of answering it |
-| `-n N` | Tokens to write at most (256) |
-| `--temp T`, `--seed N` | Randomness (0: always the most likely token) |
-| `--ram MB` | Memory for experts (4096) |
-| `--warm` | Fill that memory before the first token |
-| `--gpu` | Use the NVIDIA card |
-| `--gpu-ram MB` | Memory to use on it (nearly all that is free) |
-| `--context N` | Tokens that the context on the GPU can hold (8192) |
-| `--context-ram MB` | Memory for the context without a GPU (2048) |
-| `--context-file FILE` | Where older parts of the context go when they need more than that |
-| `--context-bits 8` or `16` | Precision of the context (8) |
-| `--guess N` | Try up to N words that followed the same words earlier; good for code and quotes (0) |
-| `--times` | Say where the time went |
+| Option of `run` | Meaning | From, to (without it) |
+| --- | --- | --- |
+| `-p TEXT`, `-f FILE` | The prompt | |
+| `--raw` | Continue the prompt instead of answering it | |
+| `-n N` | Tokens to write at most | 1 or more (256) |
+| `--temp T` | Randomness. 0: always the most likely token | 0 to 100 (0) |
+| `--seed N` | Another number gives another text when `--temp` isn't 0 | 0 or more (1) |
+| `--ram MB` | Memory for experts | 1 or more (4096) |
+| `--warm` | Fill that memory before the first token | |
+| `--half-life N` | Tokens after which a use of an expert counts half | above 0 (256) |
+| `--batch N` | Tokens of the prompt to read at once | 1 or more (512) |
+| `--guess N` | Try up to N tokens that followed the same words earlier; good for code and quotes | 0 to 63 (0) |
+| `--times` | Say where the time and memory went, and how long tokens took: median, 95th percentile, slowest | |
+| `--context-ram MB` | Memory for the context. Not with `--gpu` | 0 or more (2048) |
+| `--context-file FILE` | Where older parts of the context go when they need more than that. Not with `--gpu` | |
+| `--context-bits N` | Precision of the context. Not with `--gpu` | 8 or 16 (8) |
+| `--gpu` | Use the NVIDIA card. **Experimental** | |
+| `--gpu-ram MB` | Memory to use on it | 1 or more (nearly all that is free) |
+| `--context N` | Tokens that the context on the card can hold | 64 or more (8192) |
+
+A misspelt option, one given twice, a value out of range or an option that would do nothing stops the program with a message. `llm-lab --help` has the short version of this table. Until version 1.0 options may still change; each change is named in the message of its commit. A packed file belongs to the version that made it: keep the GGUF if you can.
 
 `./llm-lab check model.llm` compares your GPU with your processor on any packed model, such as the small one in `models`.
 
@@ -60,6 +101,31 @@ Every green run under [Actions](https://github.com/simomistralii/llm-lab/actions
 
 WSL2 gets half of the computer's RAM unless you raise `memory` in `.wslconfig`. Keep the model inside WSL's own disk, since `/mnt/c` is slow.
 
+## When something goes wrong
+
+| Message | What to do |
+| --- | --- |
+| `Illegal instruction`, or the program ends at once without a word | The processor has no AVX2. Build with `BLOOD_CPU=x86-64` in front |
+| `the weight format Q5_K isn't supported yet` | Take another file of the same model, such as Q4_K_M, Q6_K or Q8_0 |
+| `the architecture … isn't supported yet` | Only the models under [What it reads](#what-it-reads) work |
+| `the model file is damaged` or `not a valid GGUF file` | The download or the packing didn't finish. Compare the size with the page you got it from, then download or pack again |
+| `No space left on device` | Packing needs as much room as the GGUF has. What was written is removed again |
+| `this needs … MB, but the computer has …` | Lower `--ram`. If the weights that every token needs are already too many, the model is too large for this computer |
+| `the context needs more than … MB` | Raise `--context-ram`, or give `--context-file` so that older parts go to the disk |
+| `there is no NVIDIA driver on this computer` | Install or update the card's driver, or leave out `--gpu` |
+| `the context on the GPU is full` | Raise `--context`. It takes room from experts on the card |
+
+If replies are strange, compare with llama.cpp on the same GGUF at `--temp 0`. Different text there is a bug worth an [issue](https://github.com/simomistralii/llm-lab/issues), with the name of the file and the prompt.
+
+### Why is it slower than I expected?
+
+- **The build has no `--lto=thin`.** The kernels are then half as fast.
+- **Few experts are in memory.** `--times` says how many were, and how fast the disk was. Below 90%, the disk sets the speed: raise `--ram`, or close other programs. The first replies are slower; `--warm` helps.
+- **The disk isn't an NVMe SSD**, or the model is under `/mnt/c` in WSL2.
+- **The model fits in memory.** llama.cpp has faster kernels for that case: it uses 8-bit instructions that Blood 0.0.28 doesn't offer on processors without AVX-512.
+- **The context is long.** Every token looks at all earlier ones.
+- **The laptop runs on its battery**, or is hot.
+
 ## What it reads
 
 | | |
@@ -67,7 +133,7 @@ WSL2 gets half of the computer's RAM unless you raise `memory` in `.wslconfig`. 
 | Models | gpt-oss, Qwen3-MoE, Qwen3, Qwen2 and 2.5, Llama 3.0 |
 | Weights | F32, F16, BF16, Q8_0, Q6_K, Q4_K, Q4_0, MXFP4 |
 
-Other files are refused with a reason.
+Q4_K_M and Q4_K_S files work when they mix only these formats, which is usual. Q5_K, Q3_K, Q2_K and the IQ formats, files in several parts, and Llama 3.1 and later aren't supported yet. Other files are refused with a reason, which names the format.
 
 ## Limits
 
@@ -80,13 +146,29 @@ Other files are refused with a reason.
 
 ## How it is checked
 
-- `blood test --engine native`: kernels, cache and context against slow and simple versions.
-- `tools/compare.py`: scores against llama.cpp's on eight small models. With F32 and F16 they differ by less than 0.1%, and the best token is always the same. With 4 and 8 bits they differ by 1 to 3%, since both engines round differently, and the best token is the same for 96 to 100%.
-- `gpu/fake_cuda.c` stands in for NVIDIA's driver and runs the GPU's programs on the processor. There, the GPU part is within 0.02% of exact arithmetic (`tools/widen.py` makes the exact model), in any order of the threads.
-- `tools/check_tokens.py`: 12,192 texts are split exactly like llama.cpp does it.
-- `tools/check_limits.py`: little memory gives the same bytes as a lot of it.
+[Continuous integration](.github/workflows/ci.yml) does all of this on Linux for every change, and builds and runs the program on Windows:
 
-The comments at the top of each tool say how to run it.
+- **Against llama.cpp**, at a fixed version (`tools/against_llama.sh`). The scores of nine small models: with F32 and F16 they differ by less than 0.1%, and the best token is always the same. With 4 and 8 bits they differ by 1 to 4%, since both engines round differently, and the best token is the same for 94 to 100%. 12,192 texts are split into exactly the same tokens.
+- **Damaged files** (`tools/fuzz.py`): hundreds of GGUF and packed files that were cut off or changed have to give a message or a reply, never a crash.
+- **Little memory** gives the same bytes as a lot of it (`tools/check_limits.py`).
+- **Kernels, cache and context** against slow and simple versions (`blood test --engine native`).
+- **The GPU's programs** on a pretended card: `gpu/fake_cuda.c` stands in for NVIDIA's driver and runs them on the processor. They are within 0.02% of exact arithmetic (`tools/widen.py` makes the exact model), in any order of the threads. This says nothing about a real card's speed.
+
+To compare the speed with llama.cpp on your computer:
+
+```sh
+sh tools/against_llama.sh
+python3 tools/bench.py ./llm-lab build/against-llama/ref-logits model.gguf --ram 4000 8000
+```
+
+It builds llama.cpp for the processor, gives both programs the same tokens, and says how long each took, how many experts were in memory and how much memory was used. `--limit 2500`, as root on Linux, gives each only that many MB.
+
+## More
+
+- [docs/architecture.md](docs/architecture.md): how a token goes through the program
+- [docs/design.md](docs/design.md): what was measured, what is calculated, and why things are as they are
+- [SECURITY.md](SECURITY.md): what the program trusts, and how to report a problem
+- [CONTRIBUTING.md](CONTRIBUTING.md): how to change it
 
 ## Credits
 

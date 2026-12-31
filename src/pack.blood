@@ -107,6 +107,102 @@ pub fn Header.stride(h: Header) -> u64 {
     most
 }
 
+fn bad(what: str) -> Problem { Problem { message: "the model file is damaged or isn't supported: $what" } }
+
+fn Piece.within(p: Piece, size: u64, what: str) fails { Problem } {
+    if p.at > size || p.len > size - p.at { fail bad("$what is outside the file") }
+}
+
+/// Refuses sizes that no model has, so that what follows can multiply them without a care.
+pub fn Config.check(c: Config) fails { Problem } {
+    let known = match c.arch { "llama" | "qwen2" | "qwen3" | "qwen3moe" | "gpt-oss" => true, _ => false }
+    if !known { fail Problem { message: "the architecture ${c.arch} isn't supported yet" } }
+    if c.layers == 0 || c.layers > 4096 { fail bad("${c.layers} layers") }
+    if c.embd == 0 || c.embd > 262144 { fail bad("an embedding of ${c.embd} numbers") }
+    if c.heads == 0 || c.heads > 4096 || c.kv_heads == 0 || c.kv_heads > c.heads || c.heads % c.kv_heads != 0 {
+        fail bad("${c.heads} heads with ${c.kv_heads} for keys and values")
+    }
+    if c.head_dim == 0 || c.head_dim > 4096 || c.head_dim % 16 != 0 { fail bad("heads of ${c.head_dim} numbers, which isn't a multiple of 16") }
+    if c.vocab == 0 || c.vocab > 16777216 { fail bad("${c.vocab} tokens") }
+    if c.experts > 65536 || c.ff > 4194304 || c.expert_ff > 4194304 { fail bad("a network of that size") }
+    if c.experts > 0 && (c.experts_used == 0 || c.experts_used > std.num.min(c.experts, 256)) { fail bad("${c.experts_used} of ${c.experts} experts for each token") }
+    if c.experts > 0 && (c.expert_ff == 0 || c.expert_ff % 8 != 0) { fail bad("experts of ${c.expert_ff} rows") }
+    if c.window_every == 0 || c.rope_orig == 0 { fail bad("the context settings") }
+    for x in [c.rms_eps, c.rope_base, c.yarn, c.yarn_size, c.rope_linear] { if !(x.abs() < 1.0e15) { fail bad("a setting that isn't a number") } }
+    if c.rms_eps < 0.0 || c.rope_base <= 1.0 || c.yarn < 0.0 || c.yarn_size <= 0.0 || c.rope_linear <= 0.0 { fail bad("the settings of positions or norms") }
+}
+
+/// Whether a hash table has a power of two of slots, as its mask needs.
+fn table(len: u64, each: u64) -> bool { len >= each && len % each == 0 && (len / each) & (len / each - 1) == 0 }
+
+/// Whether matrix `name` is there, has this shape, and lies in the file.
+fn Header.shaped(h: Header, name: str, rows: u64, cols: u64, needed: bool, size: u64) fails { Problem } {
+    let i = h.find(name) ?? { if needed { fail bad("it has no $name") }; return }
+    let m = h.matrices[i]
+    if m.rows != rows || m.cols != cols { fail bad("$name has ${m.rows} rows of ${m.cols} numbers, not $rows of $cols") }
+    m.piece.within(size, name)?
+    let len = if m.fmt == PLAIN { rows * cols * 4 } else {
+        let f = llmlab.kern.Fmt.from_code(m.fmt) ?? fail bad("$name has an unknown format")
+        if cols % f.block() != 0 { fail bad("$name has $cols columns") }
+        f.bytes(rows, cols)
+    }
+    if m.piece.len != len { fail bad("$name has the wrong size") }
+    // Norms and biases are read as numbers, the others as packed rows.
+    if (m.fmt == PLAIN) != (name.contains("norm") || name.ends_with(".bias") || name.contains("sinks")) { fail bad("$name has the wrong format") }
+}
+
+/// Checks everything that the engine relies on, for a file of `size` bytes.
+pub fn Header.check(h: Header, size: u64) fails { Problem, llmlab.repack.Unsupported } {
+    let c = h.config
+    c.check()?
+    let (e, d) = (c.embd, c.head_dim)
+    for l in 0..c.layers {
+        let b = "blk.$l"
+        h.shaped("$b.attn_norm.weight", 1, e, true, size)?
+        h.shaped(if c.arch == "gpt-oss" { "$b.post_attention_norm.weight" } else { "$b.ffn_norm.weight" }, 1, e, true, size)?
+        h.shaped("$b.attn_q.weight", c.heads * d, e, true, size)?
+        h.shaped("$b.attn_k.weight", c.kv_heads * d, e, true, size)?
+        h.shaped("$b.attn_v.weight", c.kv_heads * d, e, true, size)?
+        h.shaped("$b.attn_output.weight", e, c.heads * d, true, size)?
+        h.shaped("$b.attn_q.bias", 1, c.heads * d, false, size)?
+        h.shaped("$b.attn_k.bias", 1, c.kv_heads * d, false, size)?
+        h.shaped("$b.attn_v.bias", 1, c.kv_heads * d, false, size)?
+        h.shaped("$b.attn_output.bias", 1, e, false, size)?
+        h.shaped("$b.attn_q_norm.weight", 1, d, false, size)?
+        h.shaped("$b.attn_k_norm.weight", 1, d, false, size)?
+        h.shaped("$b.attn_sinks.weight", 1, c.heads, false, size)?
+        if c.experts > 0 {
+            h.shaped("$b.ffn_gate_inp.weight", c.experts, e, true, size)?
+            h.shaped("$b.ffn_gate_inp.bias", 1, c.experts, false, size)?
+            h.shaped("$b.ffn_gate_exps.bias", c.experts, c.expert_ff, false, size)?
+            h.shaped("$b.ffn_up_exps.bias", c.experts, c.expert_ff, false, size)?
+            h.shaped("$b.ffn_down_exps.bias", c.experts, e, false, size)?
+        } else {
+            h.shaped("$b.ffn_gate.weight", c.ff, e, true, size)?
+            h.shaped("$b.ffn_up.weight", c.ff, e, true, size)?
+            h.shaped("$b.ffn_down.weight", e, c.ff, true, size)?
+        }
+    }
+    h.shaped("output_norm.weight", 1, e, true, size)?
+    h.shaped("output.weight", c.vocab, e, true, size)?
+    if h.experts.len() != (if c.experts > 0 { c.layers } else { 0 }) { fail bad("experts for ${h.experts.len()} layers") }
+    for x in h.experts {
+        let what = "layer ${x.layer}'s experts"
+        let fi = llmlab.kern.Fmt.from_code(x.fmt_in) ?? fail bad("$what have an unknown format")
+        let fd = llmlab.kern.Fmt.from_code(x.fmt_down) ?? fail bad("$what have an unknown format")
+        if e % fi.block() != 0 || c.expert_ff % fd.block() != 0 { fail bad("$what have a size that their format can't have") }
+        if x.in_bytes != fi.bytes(c.expert_ff * 2, e) || x.bytes != x.in_bytes + fd.bytes(e, c.expert_ff) { fail bad("$what have the wrong size") }
+        if x.stride < x.bytes || x.stride > x.bytes + ALIGN { fail bad("$what have the wrong distance") }
+        Piece { at: x.at, len: x.stride * c.experts }.within(size, what)?
+    }
+    if h.embd.len != llmlab.repack.row_bytes(h.embd_kind, e)? * c.vocab { fail bad("the embeddings have the wrong size") }
+    h.embd.within(size, "the embeddings")?
+    let v = h.vocab
+    for p in [v.ends, v.texts, v.kinds, v.singles, v.merges, v.words] { p.within(size, "the vocabulary")? }
+    if v.ends.len != c.vocab * 4 || v.kinds.len != c.vocab || v.singles.len != 1024 || !table(v.merges.len, 16) || !table(v.words.len, 4) { fail bad("the vocabulary has the wrong size") }
+    if v.bos >= c.vocab.to_i64() || v.eos >= c.vocab.to_i64() || v.eot >= c.vocab.to_i64() { fail bad("a special token that doesn't exist") }
+}
+
 /// Reads exactly `len` bytes.
 pub fn read(fd: std.os.Fd, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let b = std.bytes.Bytes.with_capacity(len)
@@ -123,7 +219,7 @@ pub fn read_to(fd: std.os.Fd, at: u64, len: u64, mut b: std.bytes.Bytes) needs {
     }
 }
 
-pub fn open_header(fd: std.os.Fd) -> Header needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+pub fn open_header(fd: std.os.Fd) -> Header needs { std.sys.Fs } fails { std.sys.IoError, Problem, llmlab.repack.Unsupported } {
     let start = read(fd, 0, 16)?
     let b = start.view_of()
     for i in 0..8u64 { if b[i] != MAGIC[i] { fail Problem { message: "not a packed model: run `llm-lab pack model.gguf model.llm` first" } } }
@@ -131,7 +227,9 @@ pub fn open_header(fd: std.os.Fd) -> Header needs { std.sys.Fs } fails { std.sys
     for i in 0..8u64 { len = len | (b[8 + i].to_u64() << (i * 8).to_u32()) }
     if len > 67108864 { fail Problem { message: "the header is too large" } }
     let text = read(fd, 16, len)?
-    std.json.decode_bytes<Header>(text.view_of()) catch { _ => fail Problem { message: "the header is damaged" } }
+    let h = std.json.decode_bytes<Header>(text.view_of()) catch { _ => fail Problem { message: "the header is damaged" } }
+    h.check(std.sys.Fs.size(fd)?)?
+    move h
 }
 
 /// A GGUF file that is being read.
@@ -413,10 +511,17 @@ needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Pr
     let s = open_gguf(from)?
     defer s.close()
     let part = "$to.part"
-    let h = fill(s, part)?
+    // Half a model is of no use, and may have filled the disk.
+    errdefer discard(part)
+    let h = fill(s, part) catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path: if path.is_empty() { part.clone() } else { path } },
+        _ => ?,
+    }
     std.sys.Fs.rename(part, to)?
     move h
 }
+
+fn discard(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) catch { _ => return } }
 
 fn Source.close(move s: Source) needs { std.sys.Fs } {
     let Source { fd, .. } = move s
@@ -431,6 +536,7 @@ fn Writer.close(move w: Writer) needs { std.sys.Fs } {
 fn fill(s: Source, part: str) -> Header
 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Problem, llmlab.repack.Unsupported } {
     let c = config(s)?
+    c.check()?
     let w = Writer { fd: std.sys.Fs.open(part, .Truncate)?, at: HEAD_ROOM }
     defer w.close()
     let v = vocab(s, mut w)?
@@ -468,6 +574,7 @@ needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Pr
     if text.len() + 16 > HEAD_ROOM { fail Problem { message: "the header is too large" } }
     let start: Vec<u8> = []
     start.push_bytes(MAGIC)
+    h.check(std.num.max(w.at, HEAD_ROOM))?
     start.push_u64_le(text.len())
     start.push_bytes(std.bytes.of_str(text))
     let _ = std.sys.Fs.write_at(w.fd, 0, start)?

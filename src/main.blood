@@ -12,32 +12,142 @@ fn parse_ids(text: str) -> Vec<u32> fails { Usage } {
     out
 }
 
-/// The value after `--name`, or `other`.
+/// The value after `--name`, or `other`. [[validate]] has seen to it that there is one.
 fn option(args: [str], name: str, other: str) -> str {
-    for i in 0..args.len() { if args[i] == name && i + 1 < args.len() { return args[i + 1].clone() } }
+    let i: u64 = 1
+    while i + 1 < args.len() {
+        if args[i] == name { return args[i + 1].clone() }
+        i += if spec(args[i]) is .Some(o) && o.value { 2 } else { 1 }
+    }
     other.clone()
 }
 
+/// Whether `name` is given, as an option and not as the value of another one.
 fn has(args: [str], name: str) -> bool {
-    for a in args { if a == name { return true } }
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == name { return true }
+        i += if spec(args[i]) is .Some(o) && o.value { 2 } else { 1 }
+    }
     false
 }
 
-fn number(args: [str], name: str, other: f64) -> f64 fails { Usage } {
-    let t = option(args, name, "")
-    if t.is_empty() { return other }
-    std.num.parse_f64(t) catch { _ => fail Usage { message: "$name needs a number, not $t" } }
+/// The number after `--name`, whose range [[validate]] has checked.
+fn number(args: [str], name: str, other: f64) -> f64 { std.num.parse_f64(option(args, name, "$other")) catch { _ => other } }
+
+fn short(x: f64) -> str { if x == x.floor() { "${x.to_i64()}" } else { "$x" } }
+
+/// An option: whether a value follows it, which commands take it, whether it only means something with or without a GPU, and which
+/// numbers it takes.
+struct Opt { name: str, value: bool, commands: str, gpu: Option<bool>, range: Option<(f64, f64)> }
+
+const OPTIONS: [Opt; 18] = [
+    Opt { name: "-p", value: true, commands: "run", gpu: .None, range: .None },
+    Opt { name: "-f", value: true, commands: "run", gpu: .None, range: .None },
+    Opt { name: "-n", value: true, commands: "run", gpu: .None, range: .Some((1.0, 1000000000.0)) },
+    Opt { name: "--raw", value: false, commands: "run", gpu: .None, range: .None },
+    Opt { name: "--temp", value: true, commands: "run", gpu: .None, range: .Some((0.0, 100.0)) },
+    Opt { name: "--seed", value: true, commands: "run", gpu: .None, range: .Some((0.0, 4294967295.0)) },
+    Opt { name: "--guess", value: true, commands: "run", gpu: .None, range: .Some((0.0, 63.0)) },
+    Opt { name: "--times", value: false, commands: "run", gpu: .None, range: .None },
+    Opt { name: "--warm", value: false, commands: "run", gpu: .None, range: .None },
+    Opt { name: "--ram", value: true, commands: "run logits check", gpu: .None, range: .Some((1.0, LOTS)) },
+    Opt { name: "--half-life", value: true, commands: "run logits check", gpu: .None, range: .Some((0.01, LOTS)) },
+    Opt { name: "--batch", value: true, commands: "run logits", gpu: .None, range: .Some((1.0, 1048576.0)) },
+    Opt { name: "--context-ram", value: true, commands: "run logits", gpu: .Some(false), range: .Some((0.0, LOTS)) },
+    Opt { name: "--context-file", value: true, commands: "run logits", gpu: .Some(false), range: .None },
+    Opt { name: "--context-bits", value: true, commands: "run logits", gpu: .Some(false), range: .None },
+    Opt { name: "--gpu", value: false, commands: "run logits", gpu: .None, range: .None },
+    Opt { name: "--context", value: true, commands: "run logits", gpu: .Some(true), range: .Some((64.0, 16777216.0)) },
+    Opt { name: "--gpu-ram", value: true, commands: "run logits check", gpu: .Some(true), range: .Some((1.0, LOTS)) },
+]
+
+fn spec(name: str) -> Option<Opt> {
+    if name == "--tokens" { return .Some(Opt { name: "--tokens", value: true, commands: "logits", gpu: .None, range: .None }) }
+    for o in OPTIONS { if o.name == name { return .Some(o.clone()) } }
+    .None
+}
+
+/// Refuses options that don't exist, that this command doesn't take, that are given twice, or that would do nothing, so that a
+/// typing mistake can't go unnoticed.
+fn validate(args: [str]) fails { Usage } {
+    let command = args[0]
+    let files: u64 = if command == "pack" { 2 } else { 1 }
+    let seen: Vec<str> = []
+    let i: u64 = 1
+    let found: u64 = 0
+    while i < args.len() {
+        if spec(args[i]) is .Some(o) {
+            if !o.commands.contains(command) { fail Usage { message: "$command doesn't take ${o.name}" } }
+            for s in seen { if s == o.name { fail Usage { message: "${o.name} is given twice" } } }
+            if o.value && i + 1 >= args.len() { fail Usage { message: "${o.name} needs a value" } }
+            seen.push(o.name.clone())
+            if o.range is .Some((least, most)) {
+                let t = args[i + 1]
+                let x = std.num.parse_f64(t) catch { _ => fail Usage { message: "${o.name} needs a number, not $t" } }
+                if !(x >= least && x <= most) { fail Usage { message: "${o.name} must be from ${short(least)} to ${short(most)}, not $t" } }
+            }
+            i += if o.value { 2 } else { 1 }
+        } else {
+            if args[i].starts_with("-") { fail Usage { message: "there is no option ${args[i]}: see llm-lab --help" } }
+            found += 1
+            i += 1
+        }
+    }
+    if found != files || args[1].starts_with("-") { fail Usage { message: if files == 2 { "usage: llm-lab pack model.gguf model.llm" } else { "usage: llm-lab $command model.llm [options]" } } }
+    let gpu = command == "check" || has(args, "--gpu")
+    for s in seen {
+        let .Some(o) = spec(s) else { continue }
+        if o.gpu is .Some(want) && want != gpu { fail Usage { message: if want { "$s does nothing without --gpu" } else { "$s does nothing with --gpu, where the context stays on the card: use --context" } } }
+    }
+    if (command == "pack" && args[1] == args[2]) || option(args, "--context-file", "") == args[1] { fail Usage { message: "${args[1]} would be overwritten: name another file" } }
+    let bits = option(args, "--context-bits", "8")
+    if bits != "8" && bits != "16" { fail Usage { message: "--context-bits must be 8 or 16, not $bits" } }
+    if has(args, "-p") && has(args, "-f") { fail Usage { message: "give the prompt with -p or with -f, not both" } }
 }
 
 const MB: f64 = 1048576.0
+/// More than any computer has, in MB, and more than any context.
+const LOTS: f64 = 100000000.0
 
-fn limits(args: [str]) -> llmlab.model.Limits fails { Usage } {
+fn limits(args: [str]) -> llmlab.model.Limits {
     llmlab.model.Limits {
-        experts: (number(args, "--ram", 4096.0)? * MB).to_u64(),
-        context: (number(args, "--context-ram", 2048.0)? * MB).to_u64(),
+        experts: (number(args, "--ram", 4096.0) * MB).to_u64(),
+        context: (number(args, "--context-ram", 2048.0) * MB).to_u64(),
         width: if option(args, "--context-bits", "8") == "16" { 2 } else { 1 },
-        half_life: number(args, "--half-life", 256.0)?,
+        half_life: number(args, "--half-life", 256.0),
     }
+}
+
+@repr(C) @derive(Copy) pub struct MemoryStatus { size: u32, load: u32, total: u64, free: u64, page: u64, page_free: u64, virtual: u64, virtual_free: u64, extended: u64 }
+
+/// How much RAM the computer has, or 0 if that can't be found out.
+fn total_memory() -> u64 needs { std.sys.Fs, llmlab.cuda.Win } {
+    match std.os.target() {
+        .Windows => {
+            let m = MemoryStatus { size: 64, load: 0, total: 0, free: 0, page: 0, page_free: 0, virtual: 0, virtual_free: 0, extended: 0 }
+            if llmlab.cuda.Win.memory(mut m) != 0 { m.total } else { 0 }
+        }
+        _ => {
+            let text = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/meminfo") catch { _ => return 0 })
+            for line in text.split("\n") {
+                if !line.starts_with("MemTotal:") { continue }
+                for word in line.split(" ") { 
+                    let kb = std.num.parse_u64(word) catch { _ => continue }
+                    return kb * 1024
+                }
+            }
+            0
+        }
+    }
+}
+
+/// Stops before the computer runs out of memory, rather than in the middle of a reply.
+fn afford(m: llmlab.model.Model, l: llmlab.model.Limits) needs { std.sys.Fs, llmlab.cuda.Win } fails { Usage } {
+    let total = total_memory()
+    let experts = std.num.min(l.experts, m.expert_bytes())
+    if total == 0 || m.resident + experts <= total { return }
+    fail Usage { message: "this needs ${(m.resident + experts) / 1048576} MB, ${m.resident / 1048576} of them for the weights that every token needs, but the computer has ${total / 1048576} MB: lower --ram" }
 }
 
 fn spill(args: [str]) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -49,8 +159,8 @@ fn spill(args: [str]) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.
 fn card(args: [str], m: llmlab.model.Model) -> Vec<llmlab.gpu.Gpu>
 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, llmlab.cuda.Driver, llmlab.cuda.Unix, llmlab.cuda.Win } fails { Usage, llmlab.pack.Problem } {
     if !has(args, "--gpu") { return [] }
-    let g = llmlab.gpu.open(m, number(args, "--context", 8192.0)?.to_u64(), (number(args, "--gpu-ram", 0.0)? * MB).to_u64())?
-    std.sys.Stdio.eprintln("${g.cuda.name}: ${g.slots.len()} of ${g.here.len()} experts on it")
+    let g = llmlab.gpu.open(m, number(args, "--context", 8192.0).to_u64(), (number(args, "--gpu-ram", 0.0) * MB).to_u64())?
+    std.sys.Stdio.eprintln("${g.cuda.name}: ${g.slots.len()} of ${g.here.len()} experts on it (experimental, never checked on a real card)")
     [move g]
 }
 
@@ -109,6 +219,15 @@ fn unfinished(b: [u8]) -> u64 {
     0
 }
 
+fn millis(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1000000.0, 1) }
+
+/// How even the speed is: the median, the 95th percentile and the slowest.
+fn spread(mut passes: Vec<u64>) -> str {
+    passes.sort()
+    let n = passes.len()
+    "a pass took ${millis(passes[n / 2])} ms in the middle, ${millis(passes[n * 95 / 100])} ms at 95%, ${millis(passes[n - 1])} ms at most"
+}
+
 fn ms(ns: u64) -> u64 { ns / 1000000 }
 
 fn speed(n: u64, ns: u64) -> str { std.text.fmt_f64_fixed(n.to_f64() * 1000000000.0 / std.num.max(1, ns).to_f64(), 1) }
@@ -119,10 +238,13 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
     let m = llmlab.model.open(args[1])?
     defer m.close()
     let t = llmlab.tokenizer.open(m)?
-    let s = m.session(limits(args)?, spill(args)?)?
+    let l = limits(args)
+    afford(m, l)?
+    let s = m.session(l, spill(args)?)?
     defer s.close()
     let g = card(args, m)?
     if has(args, "--warm") { if g.len() > 0 { m.warm(mut s, g[0].here)? } else { m.warm(mut s, [])? } }
+    let warmed = s.cache.read
     let prompt = option(args, "-p", "")
     let file = option(args, "-f", "")
     if !file.is_empty() { prompt = std.text.from_utf8_lossy(std.sys.Fs.read(file)?) }
@@ -130,7 +252,7 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
     if ids.len() == 0 { fail Usage { message: "give a prompt with -p or -f" } }
     let asked = ids.len()
     let opened = std.perf.now_ns()
-    let batch = std.num.max(1, number(args, "--batch", 512.0)?.to_u64())
+    let batch = number(args, "--batch", 512.0).to_u64()
     let scores: Vec<f32> = []
     let at: u64 = 0
     while at < ids.len() {
@@ -142,11 +264,12 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
     let (hits, misses) = (s.cache.hits, s.cache.misses)
     let spent = s.times
     let (waited, helped) = if g.len() > 0 { (g[0].waited, g[0].helped) } else { (0u64, 0u64) }
-    let count = number(args, "-n", 256.0)?.to_u64()
-    let heat = number(args, "--temp", 0.0)?.to_f32()
-    let r = std.rand.seeded(number(args, "--seed", 1.0)?.to_u64())
-    let most = std.num.min(number(args, "--guess", 0.0)?.to_u64(), llmlab.kv.REGRET - 1)
+    let count = number(args, "-n", 256.0).to_u64()
+    let heat = number(args, "--temp", 0.0).to_f32()
+    let r = std.rand.seeded(number(args, "--seed", 1.0).to_u64())
+    let most = number(args, "--guess", 0.0).to_u64()
     let held = std.bytes.Bytes.new()
+    let passes: Vec<u64> = []
     let made: u64 = 0
     let guessed: u64 = 0
     let right: u64 = 0
@@ -162,7 +285,9 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
         std.sys.Stdio.write_out(held.view_of()[0..ready])?
         held.consume(ready)
         if made == count { break }
+        let start = std.perf.now_ns()
         let all = step(m, mut g, mut s, batch, true)?
+        passes.push(std.perf.now_ns() - start)
         let size = all.len() / batch.len()
         let i: u64 = 0
         next = choose(all[0..size], heat, 0.05, mut r)
@@ -184,6 +309,11 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
     std.sys.Stdio.eprintln("prompt: $asked tokens, ${speed(asked, read - opened)} per second")
     if made > 1 { std.sys.Stdio.eprintln("reply: $made tokens, ${speed(made - 1, done - read)} per second") }
     if guessed > 0 { std.sys.Stdio.eprintln("guesses: $right of $guessed right") }
+    if has(args, "--times") && passes.len() > 0 {
+        std.sys.Stdio.eprintln(spread(mut passes))
+        if std.perf.peak_rss_bytes() is .Some(b) { std.sys.Stdio.eprintln("${b / 1048576} MB of RAM at most, of which --ram allowed ${l.experts / 1048576} for experts") }
+        if s.times.reading > 0 { std.sys.Stdio.eprintln("the disk gave ${(s.cache.read - warmed) / std.num.max(1, s.times.reading / 1000)} MB/s") }
+    }
     if has(args, "--times") && g.len() > 0 {
         std.sys.Stdio.eprintln("reply: ${ms(done - read)} ms, of which ${ms(g[0].waited - waited)} ms waiting for the GPU and ${ms(g[0].helped - helped)} ms for experts on the processor")
     } else if has(args, "--times") {
@@ -195,6 +325,33 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
     if h + w > 0 { std.sys.Stdio.eprintln("experts while replying: ${h * 100 / (h + w)}% were in memory, ${s.cache.read / 1048576} MB read in all, ${ms(s.times.waiting)} ms waited for the disk") }
 }
 
+const HELP: str = "llm-lab runs large language models that don't fit in memory.
+
+  llm-lab pack model.gguf model.llm    make a packed model from a GGUF file
+  llm-lab run model.llm -p TEXT        answer TEXT
+  llm-lab check model.llm              compare the NVIDIA card with the processor
+
+Options of run:
+  -p TEXT, -f FILE     the prompt
+  --raw                continue the prompt instead of answering it
+  -n N                 tokens to write at most (256)
+  --temp T, --seed N   randomness (0: always the most likely token)
+  --guess N            try up to N tokens that followed the same words earlier (0)
+  --ram MB             memory for experts (4096)
+  --warm               fill that memory before the first token
+  --half-life N        tokens after which a use of an expert counts half (256)
+  --batch N            tokens of the prompt to read at once (512)
+  --times              say where the time and memory went
+Without --gpu:
+  --context-ram MB     memory for the context (2048)
+  --context-file FILE  where older parts of the context go when they need more
+  --context-bits 8|16  precision of the context (8)
+With an NVIDIA card (experimental: never checked on a real one):
+  --gpu                use it
+  --gpu-ram MB         memory to use on it (nearly all that is free)
+  --context N          tokens that the context can hold (8192)
+"
+
 /// Runs the same tokens on the processor and on the GPU, and says how far the scores are apart.
 fn check(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, llmlab.cuda.Driver, llmlab.cuda.Unix, llmlab.cuda.Win }
 fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
@@ -203,11 +360,11 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
     let r = std.rand.seeded(1)
     let ids: Vec<u32> = []
     for _ in 0..100u64 { ids.push((r.unit() * std.num.min(m.head.config.vocab, 1000).to_f64()).to_u32()) }
-    let a = m.session(limits(args)?, .None)?
+    let a = m.session(limits(args), .None)?
     defer a.close()
-    let b = m.session(limits(args)?, .None)?
+    let b = m.session(limits(args), .None)?
     defer b.close()
-    let g: Vec<llmlab.gpu.Gpu> = [llmlab.gpu.open(m, 256, (number(args, "--gpu-ram", 0.0)? * MB).to_u64())?]
+    let g: Vec<llmlab.gpu.Gpu> = [llmlab.gpu.open(m, 256, (number(args, "--gpu-ram", 0.0) * MB).to_u64())?]
     std.sys.Stdio.eprintln("${g[0].cuda.name}: ${g[0].slots.len()} of ${g[0].here.len()} experts on it")
     let one = m.run(mut a, ids, true)?
     let two = g[0].run(m, mut b, ids[0..90], true)?
@@ -236,10 +393,11 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
 
 fn run(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, llmlab.cuda.Driver, llmlab.cuda.Unix, llmlab.cuda.Win }
 fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
-    if args.len() < 2 { fail Usage { message: "usage: llm-lab pack|run|check|logits|tokens ... (see README.md)" } }
+    if args.len() == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" { std.sys.Stdio.write_out(HELP)?; return }
+    match args[0] { "pack" | "run" | "check" | "logits" | "tokens" => {}, _ => fail Usage { message: "there is no command ${args[0]}: see llm-lab --help" } }
+    validate(args)?
     match args[0] {
         "pack" => {
-            if args.len() < 3 { fail Usage { message: "usage: llm-lab pack model.gguf model.llm" } }
             let _ = llmlab.pack.convert(args[1], args[2])?
         }
         "run" => { generate(args)? }
@@ -248,21 +406,28 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
             let ids = parse_ids(option(args, "--tokens", ""))?
             let m = llmlab.model.open(args[1])?
             defer m.close()
-            let s = m.session(limits(args)?, spill(args)?)?
+            if ids.len() == 0 { fail Usage { message: "give tokens with --tokens 1,2,3" } }
+            for id in ids { if id.to_u64() >= m.head.config.vocab { fail Usage { message: "the model has no token $id" } } }
+            let l = limits(args)
+            afford(m, l)?
+            let s = m.session(l, spill(args)?)?
             defer s.close()
             let g = card(args, m)?
-            let batch = number(args, "--batch", 512.0)?.to_u64()
+            let batch = number(args, "--batch", 512.0).to_u64()
             let out = std.bytes.Bytes.new()
             let at: u64 = 0
+            let passes: Vec<u64> = []
             let began = std.perf.now_ns()
             while at < ids.len() {
                 let end = std.num.min(ids.len(), at + batch)
+                let start = std.perf.now_ns()
+                defer passes.push(std.perf.now_ns() - start)
                 for x in step(m, mut g, mut s, ids[at..end], true)? { out.push_u32_le(x.to_bits()) }
                 at = end
             }
             let took = std.perf.now_ns() - began
             std.sys.Stdio.write_out(out.view_of())?
-            std.sys.Stdio.eprintln("${ids.len()} tokens in ${ms(took)} ms")
+            std.sys.Stdio.eprintln("${ids.len()} tokens in ${ms(took)} ms; ${spread(mut passes)}")
             std.sys.Stdio.eprintln("experts: ${s.cache.hits} hits, ${s.cache.misses} misses; context pieces on disk: ${s.kv.away}")
             if g.len() > 0 { std.sys.Stdio.eprintln("GPU: ${g[0].hits} hits, ${g[0].misses} misses, ${g[0].moved} moved") }
         }
@@ -292,8 +457,8 @@ pub fn main() -> u8 {
         try { run(std.os.args())?; 0 } catch {
             Usage { message } => report(message),
             llmlab.pack.Problem { message } => report(message),
-            llmlab.repack.Unsupported { kind } => report("the weight format $kind isn't supported yet"),
-            std.sys.IoError { .. } => report("a file can't be read or written"),
+            llmlab.repack.Unsupported { kind } => report((llmlab.repack.Unsupported { kind }).message()),
+            std.sys.IoError { kind, path } => report(if path.is_empty() { "a file can't be read or written: ${kind.message()}" } else { "$path: ${kind.message()}" }),
         }
     }
 }

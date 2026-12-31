@@ -13,6 +13,16 @@ pub const MXFP4: u32 = 39
 
 @derive(Copy) pub struct Unsupported { kind: u32 }
 
+/// What GGUF files call their weight formats, by number.
+const NAMES: [str; 40] = ["F32", "F16", "Q4_0", "Q4_1", "", "", "Q5_0", "Q5_1", "Q8_0", "Q8_1", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "IQ2_XXS", "IQ2_XS",
+    "IQ3_XXS", "IQ1_S", "IQ4_NL", "IQ3_S", "IQ2_S", "IQ2_M", "I8", "I16", "I32", "I64", "F64", "IQ1_M", "BF16", "", "", "", "TQ1_0", "TQ2_0", "", "", "", "MXFP4"]
+
+pub fn Unsupported.message(u: Unsupported) -> str {
+    let i = u.kind.to_u64()
+    let name = if i < NAMES.len() && NAMES[i] != "" { NAMES[i].clone() } else { "number ${u.kind}" }
+    "the weight format $name isn't supported yet: use a file with F32, F16, BF16, Q8_0, Q6_K, Q4_K, Q4_0 or MXFP4"
+}
+
 /// Values per block and bytes per block.
 pub fn layout(kind: u32) -> (u64, u64) fails { Unsupported } {
     match kind {
