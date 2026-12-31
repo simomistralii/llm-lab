@@ -1,0 +1,12 @@
+llm-lab : l'essai sur ton PC
+
+1. Mets tout ce dossier où tu veux, puis double-clique sur essai.bat.
+   Windows peut dire que le programme est inconnu : "Informations complémentaires", puis "Exécuter quand même".
+2. Il cherche les modèles GGUF de ton PC et te propose une liste. Appuie sur Entrée pour prendre le premier.
+   Tu peux aussi déposer un fichier GGUF sur essai.bat.
+3. S'il trouve ton llama.cpp, il propose de mesurer le même fichier avec lui, pour comparer.
+4. Laisse-le finir sans utiliser le PC pour autre chose, branché sur le secteur.
+5. Envoie resultat.txt. Il contient des vitesses et le nom du modèle, aucun de tes dossiers.
+
+Il ne télécharge rien, ne copie rien et ne modifie aucun modèle.
+Ferme llama.cpp et les jeux avant, pour que la carte graphique soit libre.

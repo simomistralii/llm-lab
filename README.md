@@ -1,6 +1,6 @@
 # llm-lab
 
-Runs large language models that don't fit in memory. It is written from scratch in [Blood](https://github.com/anomalyco/blood), reads the same GGUF files as [llama.cpp](https://github.com/ggml-org/llama.cpp) and gives the same answers.
+Runs large language models that don't fit in memory. It is written from scratch in [Blood](https://github.com/anomalyco/blood), runs the same GGUF files as [llama.cpp](https://github.com/ggml-org/llama.cpp) and gives the same answers.
 
 A mixture-of-experts model only uses a few of its experts for each token. llm-lab keeps the ones that are used most on the graphics card, the next ones in as much RAM as you allow, and reads the others from the SSD while it computes.
 
@@ -11,6 +11,7 @@ A mixture-of-experts model only uses a few of its experts for each token. llm-la
 | Processor, Linux and Windows | Works. Checked against llama.cpp for every change |
 | NVIDIA card (`--gpu`) | **Experimental: it has never run on a real card.** NVIDIA's compiler accepts its programs for the RTX 50 series and they give the right numbers on a pretended card. Whether they run on yours, and how fast, is unknown |
 | Large real models | Not tried yet. The checks use small models and one of 8.2 GiB with random weights |
+| Qwen4 35B-A3B | Its architecture is checked against llama.cpp on small models, and its own layer for guessing ahead too. The real model hasn't been tried |
 
 This is an early version, written in a language that is itself early. If a model fits in your memory, llama.cpp is faster today.
 
@@ -36,38 +37,56 @@ The model has random weights in the shape of a real one, because no real one cou
 | System | Linux or Windows, 64 bits |
 | Processor | x86-64 with AVX2, FMA and F16C: Intel from 2013 (Haswell), AMD from 2017 (Zen). Older ones work with a slower build, see below |
 | RAM | The weights that every token uses, plus `--ram` for experts and `--context-ram` for the context. A dense model has to fit whole. `run` stops with a message if weights and experts together are more than the computer has |
-| Disk | Room for the model twice while packing, once after. An NVMe SSD if the model is larger than your RAM |
+| Disk | Nothing more than the GGUF file. An NVMe SSD if the model is larger than your RAM |
 | GPU | Not needed. For `--gpu`: an NVIDIA card, RTX 30 or newer, with its usual driver. No CUDA toolkit |
-| To build | [Blood 0.0.28](https://github.com/anomalyco/blood/releases), that version exactly |
+| To build | [Blood 0.0.28](https://github.com/anomalyco/blood/releases), that version exactly. See [the version of Blood](CONTRIBUTING.md#the-version-of-blood) |
+
+Get the right version of Blood, then build:
 
 ```sh
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh -o install.sh
+sh install.sh --version 0.0.28
 blood build --lto=thin -o llm-lab
 ```
 
-For a processor without AVX2, put `BLOOD_CPU=x86-64` in front. That build gives the same text, slower.
+`--lto=thin` matters: without it the kernels are half as fast. For a processor without AVX2, put `BLOOD_CPU=x86-64` in front. That build gives the same text, slower.
 
 A first try with a small real model, Qwen3 0.6B (639 MB):
 
 ```sh
 curl -LO https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf
-./llm-lab pack Qwen3-0.6B-Q8_0.gguf qwen.llm
-./llm-lab run qwen.llm -p "Why is the sky blue?" --times
+./llm-lab run Qwen3-0.6B-Q8_0.gguf -p "Why is the sky blue?" --times
 ```
 
 Without a download, `models` has a tiny model that writes nonsense in the style of Shakespeare. The checks use it:
 
 ```sh
-./llm-lab pack models/tiny-shakespeare-moe-Q4_0.gguf tiny.llm
-./llm-lab run tiny.llm --raw -p "ROMEO:" -n 60
+./llm-lab run models/tiny-shakespeare-moe-Q4_0.gguf --raw -p "ROMEO:" -n 60
 ```
 
 A mixture of experts, larger than memory, is what llm-lab is for. Give it the RAM that you can spare:
 
 ```sh
-./llm-lab run gpt-oss-120b.llm -p "Why is the sky blue?" --ram 20000 --warm
+./llm-lab run gpt-oss-120b-MXFP4.gguf -p "Why is the sky blue?" --ram 20000 --warm
 ```
 
-`pack` moves the weights into an order that suits the processor and the SSD, without changing their values. It needs as much disk space as the model. `--lto=thin` matters: without it the kernels are half as fast.
+With an NVIDIA card:
+
+```sh
+./llm-lab run Qwen4-35B-A3B-Q4_K_M.gguf --gpu --context 16384 -p "Why is the sky blue?" --times
+```
+
+A model in several files (`…-00001-of-00003.gguf`) runs too: keep the files together and name the first. `llm-lab find` lists the models that it finds on your computer.
+
+### Packing, for a model larger than the RAM
+
+Nothing has to be prepared. But a GGUF file has the three matrices of an expert in different places, and in an order that has to be changed for the processor. `pack` makes a copy where each expert is one read:
+
+```sh
+./llm-lab pack gpt-oss-120b-MXFP4.gguf gpt-oss-120b.llm
+```
+
+It gives the same text. It opens faster, and helps when experts keep coming from the SSD. It needs as much room again as the model.
 
 | Option of `run` | Meaning | From, to (without it) |
 | --- | --- | --- |
@@ -80,7 +99,7 @@ A mixture of experts, larger than memory, is what llm-lab is for. Give it the RA
 | `--warm` | Fill that memory before the first token | |
 | `--half-life N` | Tokens after which a use of an expert counts half | above 0 (256) |
 | `--batch N` | Tokens of the prompt to read at once | 1 or more (512) |
-| `--guess N` | Try up to N tokens that followed the same words earlier; good for code and quotes | 0 to 63 (0) |
+| `--guess N` | Try up to N tokens ahead, and keep the right ones. The text stays the same. Qwen4 has a layer of its own for that, used with `--gpu`; other models try what followed the same words earlier, which helps with code and quotes | 0 to 63 (3 for Qwen4 with `--gpu`, else 0) |
 | `--times` | Say where the time and memory went, and how long tokens took: median, 95th percentile, slowest | |
 | `--context-ram MB` | Memory for the context. Not with `--gpu` | 0 or more (2048) |
 | `--context-file FILE` | Where older parts of the context go when they need more than that. Not with `--gpu` | |
@@ -89,13 +108,13 @@ A mixture of experts, larger than memory, is what llm-lab is for. Give it the RA
 | `--gpu-ram MB` | Memory to use on it | 1 or more (nearly all that is free) |
 | `--context N` | Tokens that the context on the card can hold | 64 or more (8192) |
 
-A misspelt option, one given twice, a value out of range or an option that would do nothing stops the program with a message. `llm-lab --help` has the short version of this table. Until version 1.0 options may still change; each change is named in the message of its commit. A packed file belongs to the version that made it: keep the GGUF if you can.
+A misspelt option, one given twice, a value out of range or an option that would do nothing stops the program with a message. `llm-lab --help` has the short version of this table. Until version 1.0 options may still change; each change is named in the message of its commit. Packed files carry the version of their layout: newer programs still read the older one, and a program that is too old for a file says so.
 
-`./llm-lab check model.llm` compares your GPU with your processor on any packed model, such as the small one in `models`.
+`./llm-lab check model.gguf` compares your GPU with your processor on any model, such as the small one in `models`.
 
 ### Try it on Windows
 
-Every green run under [Actions](https://github.com/simomistralii/llm-lab/actions) has `llm-lab-windows` at the bottom of its page: a zip with the program and `essai.bat`, which checks the card, downloads a real model, and writes the speed to `resultat.txt`.
+Every green run under [Actions](https://github.com/simomistralii/llm-lab/actions) has `llm-lab-windows` at the bottom of its page: a zip with the program and `essai.bat`. It checks the card, looks for GGUF models on the computer (or takes one dropped on it), and measures the one that you choose: on the card with and without guesses, with a long prompt, with only a third of it on the card, and without the card. If you have llama.cpp's `llama-bench`, it measures the same file with that too. It downloads and copies nothing. The numbers go to `resultat.txt`, with the model's name and no folder of yours. It speaks French for now.
 
 ### WSL2
 
@@ -106,7 +125,8 @@ WSL2 gets half of the computer's RAM unless you raise `memory` in `.wslconfig`. 
 | Message | What to do |
 | --- | --- |
 | `Illegal instruction`, or the program ends at once without a word | The processor has no AVX2. Build with `BLOOD_CPU=x86-64` in front |
-| `the weight format Q5_K isn't supported yet` | Take another file of the same model, such as Q4_K_M, Q6_K or Q8_0 |
+| `the weight format … isn't supported yet` | Take another file of the same model, such as Q4_K_M, Q5_K_M, Q6_K or Q8_0 |
+| `… is missing` for a model in several files | Put all of its files in one folder, with the names they had |
 | `the architecture … isn't supported yet` | Only the models under [What it reads](#what-it-reads) work |
 | `the model file is damaged` or `not a valid GGUF file` | The download or the packing didn't finish. Compare the size with the page you got it from, then download or pack again |
 | `No space left on device` | Packing needs as much room as the GGUF has. What was written is removed again |
@@ -130,16 +150,18 @@ If replies are strange, compare with llama.cpp on the same GGUF at `--temp 0`. D
 
 | | |
 | --- | --- |
-| Models | gpt-oss, Qwen3-MoE, Qwen3, Qwen2 and 2.5, Llama 3.0 |
-| Weights | F32, F16, BF16, Q8_0, Q6_K, Q4_K, Q4_0, MXFP4 |
+| Models | Qwen4 (`qwen4exp`, text only), gpt-oss, Qwen3-MoE, Qwen3, Qwen2 and 2.5, Llama 3.0 |
+| Weights | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, Q4_0, IQ4_XS, IQ4_NL, MXFP4 |
+| Files | One, or several parts |
 
-Q4_K_M and Q4_K_S files work when they mix only these formats, which is usual. Q5_K, Q3_K, Q2_K and the IQ formats, files in several parts, and Llama 3.1 and later aren't supported yet. Other files are refused with a reason, which names the format.
+Files such as Q4_K_M mix these formats, and work. The IQ formats with 3 bits or fewer and Llama 3.1 and later aren't supported yet. Other files are refused with a reason, which names the format.
 
 ## Limits
 
 - A long context works with little RAM, but no context is endless: every token looks at all earlier ones, so each gets slower to write, and a model gets worse beyond the length it was trained for.
 - With `--gpu` the context stays on the card, and ends when `--context` is full.
-- With some experts on the GPU and others on the processor, the last digits depend on which is where, because the processor rounds to 8 bits. The GPU doesn't round.
+- With some experts on the GPU and others on the processor, the last digits depend on which is where. The processor rounds vectors to 16 bits, which is far less than what 4-bit weights are off, and the GPU doesn't round.
+- With `--gpu`, Qwen4 needs an RTX card with room for all weights but its experts and its table of word pairs, which stays on the disk.
 - Dense models must fit the card with `--gpu`.
 - Models with experts gain from a small memory. Dense models have to fit in RAM.
 - An SSD wears from writing, not reading. Only `--context-file` writes to it.
@@ -148,11 +170,11 @@ Q4_K_M and Q4_K_S files work when they mix only these formats, which is usual. Q
 
 [Continuous integration](.github/workflows/ci.yml) does all of this on Linux for every change, and builds and runs the program on Windows:
 
-- **Against llama.cpp**, at a fixed version (`tools/against_llama.sh`). The scores of nine small models: with F32 and F16 they differ by less than 0.1%, and the best token is always the same. With 4 and 8 bits they differ by 1 to 4%, since both engines round differently, and the best token is the same for 94 to 100%. 12,192 texts are split into exactly the same tokens.
+- **Against llama.cpp**, at a fixed version (`tools/against_llama.sh`). The scores of 18 small models: with F32 and F16 they differ by less than 0.1%, and the best token is always the same. With 2 to 8 bits they differ by 1 to 7%, because llama.cpp rounds vectors to 8 bits where this engine keeps 16, and the best token is the same for 92 to 100%. The weights of these models are random, which makes such differences larger. More than 18,000 texts are split into exactly the same tokens.
 - **Damaged files** (`tools/fuzz.py`): hundreds of GGUF and packed files that were cut off or changed have to give a message or a reply, never a crash.
 - **Little memory** gives the same bytes as a lot of it (`tools/check_limits.py`).
 - **Kernels, cache and context** against slow and simple versions (`blood test --engine native`).
-- **The GPU's programs** on a pretended card: `gpu/fake_cuda.c` stands in for NVIDIA's driver and runs them on the processor. They are within 0.02% of exact arithmetic (`tools/widen.py` makes the exact model), in any order of the threads. This says nothing about a real card's speed.
+- **The GPU's programs** on a pretended card: `gpu/fake_cuda.c` stands in for NVIDIA's driver and runs them on the processor. Their scores are compared with llama.cpp's too, in any order of the threads (`tools/compare_gpu.py`), and with exact arithmetic (`tools/widen.py` makes the exact model). This says nothing about a real card's speed.
 
 To compare the speed with llama.cpp on your computer:
 

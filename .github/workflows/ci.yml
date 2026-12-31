@@ -74,6 +74,7 @@ jobs:
             build/against-llama/llama.cpp
             build/against-llama/ref-logits
             build/against-llama/ref-tokens
+            build/against-llama/ref-ahead
           key: llama-cpp-${{ hashFiles('tools/against_llama.sh', 'tools/reference/*.cpp') }}
       - name: Scores, tokens and memory limits against llama.cpp
         run: |
@@ -123,19 +124,24 @@ jobs:
       - name: Put the trial together
         run: |
           New-Item -ItemType Directory llm-lab-windows | Out-Null
-          Copy-Item llm-lab.exe, tiny.llm, windows/essai.bat, LICENSE, THIRD-PARTY-NOTICES.md llm-lab-windows
+          Copy-Item llm-lab.exe, tiny.llm, windows/essai.bat, windows/LISEZMOI.txt, LICENSE, THIRD-PARTY-NOTICES.md llm-lab-windows
       - name: The trial runs, on the pretended GPU
         shell: cmd
         env:
-          NAME: tiny
-          RAM: 100
+          SHORT: --short
         run: |
           xcopy /I /Q llm-lab-windows trial
           copy nvcuda.dll trial
-          call trial\essai.bat < nul
+          mkdir "models of a friend"
+          copy models\tiny-shakespeare-moe-Q4_0.gguf "models of a friend\tiny.gguf"
+          llm-lab.exe find
+          call trial\essai.bat "%CD%\models of a friend\tiny.gguf" < nul
           type trial\resultat.txt
           findstr /C:"the GPU works" trial\resultat.txt
           findstr /C:"reply:" trial\resultat.txt
+          findstr /C:"Sans la carte, avec 8000" trial\resultat.txt
+          findstr /C:"friend" trial\resultat.txt && exit /b 1
+          exit /b 0
       - uses: actions/upload-artifact@v4
         with:
           name: llm-lab-windows

@@ -130,13 +130,13 @@ def model(path, arch, quant, expert_quant=None, embd=256, ff=512, heads=4, kv=2,
     w.close()
 
 
-def qwen4(path, quant=T.F32, expert=T.F32, thin=T.F32, table=T.F32, merged=True, layers=8, seed=5, n=512, embd=256, budget=32, mtp=False, calm=0.0):
+def qwen4(path, quant=T.F32, expert=T.F32, thin=T.F32, table=T.F32, merged=True, layers=8, seed=5, n=512, embd=256, budget=32, mtp=False, calm=0.0, split=0):
     """A small model of the qwen4exp kind: gated delta nets, sparse attention, several residual streams, and a table of word pairs.
 
     With `calm`, layers change little and the layer that guesses ahead starts like the model does, so that many of its guesses are right."""
     rng = np.random.default_rng(seed)
     arch = "qwen4exp"
-    w = gguf.GGUFWriter(path, arch)
+    w = gguf.GGUFWriter(path, arch, split_max_tensors=split)
     streams, low, state, kh, vh, kern, heads, kv, dim, rot, idim = 4, 64, 32, 2, 4, 4, 4, 2, 64, 32, 32
     # With few heads the index often scores blocks 0, and which of those llama.cpp then takes is chance.
     ih = 8
@@ -267,3 +267,5 @@ if __name__ == "__main__":
     qwen4(p("qwen4exp-f32-calm"), mtp=True, calm=0.3)
     qwen4(p("qwen4exp-f16-apart"), T.F16, T.BF16, T.BF16, T.F16, merged=False)
     qwen4(p("qwen4exp-q4_k"), T.Q8_0, T.Q4_K, T.BF16, T.IQ4_NL)
+    os.makedirs(os.path.join(out, "parts"), exist_ok=True)
+    qwen4(os.path.join(out, "parts", "m.gguf"), T.Q8_0, T.Q4_K, T.BF16, T.IQ4_NL, split=100)

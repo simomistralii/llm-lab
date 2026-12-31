@@ -1,0 +1,328 @@
+/// The trial that windows/essai.bat starts: it looks for a model on this computer, measures it in several ways, and writes what came
+/// out to resultat.txt. It speaks French, like the person it was made for.
+///
+/// It only reads what it finds, and the result has the model's name but no folder of this computer.
+namespace llmlab.trial
+
+/// A model that was found.
+struct Found { path: str, about: llmlab.pack.About }
+
+/// Most folders and files to look at below one place, and how deep.
+const LOOKS: u64 = 100000
+const DEPTH: u64 = 7
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") catch { _ => {} } }
+
+/// What somebody types, or nothing at the end of the input.
+fn typed() -> str needs { std.sys.Stdio } {
+    let line: Vec<u8> = []
+    let b = std.bytes.Bytes.with_capacity(1024)
+    while true {
+        b.clear()
+        let n = std.sys.Stdio.read_in(mut b) catch { _ => 0 }
+        if n == 0 { break }
+        line.push_bytes(b.view_of())
+        if line[line.len() - 1] == 10 { break }
+    }
+    let text = std.text.from_utf8_lossy(line).trim().clone()
+    // A file dropped into the window comes in quotes.
+    text.replace("\"", "").trim().clone()
+}
+
+fn join(a: str, b: str) -> str {
+    let cut = if std.os.target() == .Windows { "\\" } else { "/" }
+    if a.ends_with("/") || a.ends_with("\\") { "$a$b" } else { "$a$cut$b" }
+}
+
+/// The last part of a path.
+fn leaf(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    let at = b.len()
+    while at > 0 && b[at - 1] != 47 && b[at - 1] != 92 { at -= 1 }
+    std.text.from_utf8_lossy(b[at..b.len()])
+}
+
+/// All files below `dir` that `want` likes, without following links to folders.
+fn below(dir: str, want: str -> bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    let todo: Vec<(str, u64)> = [(dir.clone(), 0)]
+    let looked: u64 = 0
+    while todo.len() > 0 {
+        let (here, deep) = todo.pop() catch { _ => break }
+        let list = std.sys.Fs.list(here) catch { _ => continue }
+        for e in list {
+            looked += 1
+            if looked > LOOKS { return }
+            let path = join(here, e.name)
+            match e.kind {
+                .Dir => if deep < DEPTH { todo.push((path, deep + 1)) },
+                _ => if want(e.name.lower()) { out.push(path) },
+            }
+        }
+    }
+}
+
+/// Where programs for language models keep them, and where people put what they download.
+fn places() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    let own = std.sys.Process.self_path() catch { _ => "" }
+    if own.len() > leaf(own).len() { out.push(own[0..own.len() - leaf(own).len()].clone()) }
+    out.push(".")
+    for name in ["LLAMA_CACHE", "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"] { if std.sys.Env.var(name) is .Some(v) { out.push(v) } }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(v) { for x in ["llama.cpp", "nomic.ai"] { out.push(join(v, x)) } }
+    let homes: Vec<str> = []
+    for name in ["USERPROFILE", "HOME"] { if std.sys.Env.var(name) is .Some(v) { homes.push(v) } }
+    for h in homes {
+        for x in ["Downloads", "Desktop", "Documents", "models", "llama.cpp", ".lmstudio", ".cache"] { out.push(join(h, x)) }
+    }
+    if std.os.target() == .Windows {
+        // Folders at the top of a drive whose name says that they are for this.
+        for letter in ["C", "D", "E", "F", "G", "H"] {
+            for e in std.sys.Fs.list("$letter:\\") catch { _ => [] } {
+                let name = e.name.lower()
+                let fits = false
+                for x in ["llama", "llm", "gguf", "model", "lmstudio", "huggingface", "qwen", "download"] { if name.contains(x) { fits = true } }
+                if e.kind == .Dir && fits { out.push("$letter:\\${e.name}") }
+            }
+        }
+    }
+    out
+}
+
+/// The models below some folders, those that are made for several cards or files counted once.
+fn models(dirs: [str], mut others: u64) -> Vec<Found> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for d in dirs { below(d, { n => n.ends_with(".gguf") }, mut files) }
+    let out: Vec<Found> = []
+    let seen: Vec<str> = []
+    for path in files {
+        if llmlab.pack.part_of(path) is .Some((_, at, _)) { if at != 1 { continue } }
+        let about = llmlab.pack.about(path) catch { _ => continue }
+        if about.kind != "model" { continue }
+        // The same file can be found by several ways.
+        let key = "${leaf(path)} ${about.bytes}"
+        if seen.contains(key) { continue }
+        seen.push(key)
+        if !about.known { others += 1; continue }
+        out.push(Found { path: path.clone(), about: move about })
+    }
+    out
+}
+
+fn gigabytes(n: u64) -> str { std.text.fmt_f64_fixed(n.to_f64() / 1000000000.0, 1).replace(".", ",") }
+
+fn title(a: llmlab.pack.About) -> str {
+    let files = if a.parts > 1 { ", ${a.parts} fichiers" } else { "" }
+    "${a.name} (${a.arch}, ${a.types}), ${gigabytes(a.bytes)} Go$files"
+}
+
+/// The model that this trial was made for first, then the largest.
+fn in_order(list: [Found]) -> Vec<Found> {
+    let left: Vec<u64> = []
+    for i in 0..list.len() { left.push(i) }
+    let out: Vec<Found> = []
+    while left.len() > 0 {
+        let best: u64 = 0
+        for j in 1..left.len() {
+            let (x, y) = (list[left[j]].about.arch == "qwen4exp", list[left[best]].about.arch == "qwen4exp")
+            if (x && !y) || (x == y && list[left[j]].about.bytes > list[left[best]].about.bytes) { best = j }
+        }
+        out.push(list[left.remove(best) catch { _ => break }].clone())
+    }
+    out
+}
+
+/// Lets the person choose a model, or give one that wasn't found.
+fn choose(given: str) -> Option<Found> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let path = given.clone()
+    let others: u64 = 0
+    while true {
+        let list: Vec<Found> = []
+        if path.is_empty() {
+            say("Je cherche les modèles GGUF de ton PC, sans rien modifier...")
+            list = models(places(), mut others)
+        } else if path.lower().ends_with(".gguf") {
+            let about = llmlab.pack.about(path) catch {
+                llmlab.pack.Problem { message } => { say("Ce fichier ne se lit pas : $message"); llmlab.pack.About.empty() },
+                _ => { say("Ce fichier ne s'ouvre pas."); llmlab.pack.About.empty() },
+            }
+            if about.known { return .Some(Found { path, about: move about }) }
+            if !about.arch.is_empty() { say("llm-lab ne sait pas encore lire ce modèle : ${about.why}") }
+        } else { list = models([path], mut others) }
+        if list.len() > 0 {
+            // The model that this was made for comes first, then the largest.
+            list = in_order(list)
+            say("")
+            for i in 0..std.num.min(list.len(), 20) { say("  ${i + 1}. ${title(list[i].about)}") }
+            say("")
+            say(if list.len() == 1 { "Appuie sur Entrée pour l'essayer, ou dépose ici un autre fichier GGUF." }
+                else { "Tape le numéro du modèle à essayer (Entrée : le 1), ou dépose ici un autre fichier GGUF." })
+            let answer = typed()
+            if answer.is_empty() { return .Some(list[0].clone()) }
+            let n = std.num.parse_u64(answer) catch { _ => 0 }
+            if n >= 1 && n <= list.len() { return .Some(list[n - 1].clone()) }
+            path = answer
+            continue
+        }
+        if others > 0 { say("J'ai trouvé $others modèle(s) d'une architecture que llm-lab ne sait pas lire.") }
+        say("Dépose ici le fichier GGUF (ou son dossier), puis appuie sur Entrée. Entrée seule : arrêter.")
+        path = typed()
+        if path.is_empty() { return .None }
+    }
+    .None
+}
+
+/// What goes to resultat.txt, and the speeds so far.
+struct Log { text: str, speeds: Vec<(str, f64)> }
+
+fn Log.add(mut log: Log, text: str) { log.text = "${log.text}$text" }
+
+fn Log.save(log: Log) needs { std.sys.Fs } {
+    let all = "${log.text}--- En bref, en mots (tokens) par seconde\n${log.table()}"
+    std.sys.Fs.write("resultat.txt", std.bytes.of_str(all)) catch { _ => {} }
+}
+
+fn Log.table(log: Log) -> str {
+    let out = ""
+    for (what, speed) in log.speeds { out = "$out${std.text.fmt_f64_fixed(speed, 1).replace(".", ",")} : $what\n" }
+    out
+}
+
+/// The tokens per second of a reply, from what llm-lab says about itself or from the table of llama-bench.
+fn speed_of(text: str) -> f64 {
+    for line in text.lines() {
+        if line.starts_with("reply: ") && line.ends_with(" per second") {
+            let words = line.split(" ")
+            return std.num.parse_f64(words[words.len() - 3]) catch { _ => 0.0 }
+        }
+        if line.contains("| ") && line.contains(" tg") {
+            let cells = line.split("|")
+            for c in cells { if c.contains("±") { return std.num.parse_f64(c.split("±")[0].trim()) catch { _ => 0.0 } } }
+        }
+    }
+    0.0
+}
+
+/// Runs a program, shows what it says about itself and keeps that. The result says whether it went well.
+///
+/// Its options come in one text, with `|` between them.
+fn measure(what: str, program: str, args: str, hide: [str], keep_out: bool, mut log: Log) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    say("")
+    say("--- $what")
+    let c = std.sys.command(program)
+    for a in args.split("|") { c.args.push(a.clone()) }
+    if !keep_out { c.stdout = .Inherit }
+    c.timeout_ns = 1800000000000
+    let (text, fine): (str, bool) = ("", false)
+    try {
+        let out = std.sys.Process.run_status(c)?
+        text = std.text.from_utf8_lossy(out.stderr)
+        if keep_out { text = "${std.text.from_utf8_lossy(out.stdout)}$text" }
+        fine = out.status == .Code { code: 0 }
+        if !fine { text = "$text(arrêté : ${out.status})\n" }
+    } catch { std.sys.IoError { kind, .. } => text = "(pas lancé : ${kind.message()})\n" }
+    // Nothing of where the files are on this computer.
+    for h in hide { if h.len() > 1 { text = text.replace(h, "").replace(h.replace("\\", "/"), "") } }
+    say("")
+    say(text)
+    let speed = speed_of(text)
+    if speed > 0.0 { log.speeds.push((what.clone(), speed)) }
+    log.add("--- $what\n$text\n")
+    // After each step, so that a crash of the whole computer leaves what was measured.
+    log.save()
+    fine
+}
+
+/// About `n` words of text that never repeats.
+fn long_text(n: u64) -> str {
+    let things = ["le train", "la rivière", "un jardin", "ma voisine", "le marché", "une lettre", "la montagne", "ce moteur", "le musée", "une chanson"]
+    let acts = ["traverse", "raconte", "attend", "découvre", "répare", "oublie", "dessine", "éclaire"]
+    let ends = ["avant midi", "sous la pluie", "près du port", "sans un bruit", "depuis hier", "avec patience", "au bout de la rue"]
+    let out = "Voici un long texte. À la fin, dis en une phrase de quoi il parle.\n\n"
+    let i: u64 = 0
+    while i * 11 < n {
+        out = "$out${i + 1}. ${things[i % 10]} ${acts[i / 3 % 8]} ${things[(i * 7 + 3) % 10]} ${ends[i * 5 % 7]}.\n"
+        i += 1
+    }
+    out
+}
+
+pub fn run(given: str, short: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, llmlab.cuda.Win } {
+    say("Essai de llm-lab")
+    say("")
+    let own = std.sys.Process.self_path() catch { _ => "llm-lab" }
+    let log = Log { text: "", speeds: [] }
+    let total = llmlab.main.total_memory()
+    log.add("Essai de llm-lab ${llmlab.main.VERSION}\nRAM : ${gigabytes(total)} Go\n\n")
+    // The small model that comes with the program shows whether the card works at all.
+    let tiny = join(own[0..own.len() - leaf(own).len()], "tiny.llm")
+    let card = measure("La carte graphique calcule-t-elle juste ?", own, "check|$tiny", [], false, mut log)
+    if !card { say("La carte graphique ne marche pas avec llm-lab : la suite se fait sans elle.") }
+    let .Some(m) = choose(given) else { say("Pas de modèle, donc rien de plus à mesurer. Envoie quand même resultat.txt."); return 1 }
+    say("")
+    say("Modèle : ${title(m.about)}")
+    say("Il est lu là où il est : aucune copie, aucune place de plus sur le disque.")
+    log.add("Modèle : ${title(m.about)}\n\n")
+    let bench = if short { "" } else { other() }
+    let hide = [m.path[0..m.path.len() - leaf(m.path).len()].clone(), own[0..own.len() - leaf(own).len()].clone()]
+    let ram = "${std.num.max(2000, std.num.min(total * 4 / 10, m.about.bytes) / 1048576)}"
+    let few = if short { "16" } else { "300" }
+    let ask = "Explique en détail, en plusieurs paragraphes, pourquoi le ciel est bleu le jour et rouge le soir."
+    let (some, bit) = if short { ("8", "8") } else { ("100", "40") }
+    let room = if short { "1024" } else { "16384" }
+    if card {
+        let first = "run|${m.path}|--gpu|--times|--ram|$ram|--context|$room|-n|$few|-p|$ask"
+        let fine = measure("Vitesse sur la carte, réglages automatiques", own, first, hide, false, mut log)
+        if fine && m.about.ahead {
+            for g in ["0", "1", "2", "5"] {
+                let _ = measure("La même chose avec --guess $g", own, "$first|--guess|$g", hide, false, mut log)
+            }
+        }
+        std.sys.Fs.write("long.txt", std.bytes.of_str(long_text(if short { 100 } else { 4000 }))) catch { _ => {} }
+        let _ = measure("Long texte à lire d'abord", own, "run|${m.path}|--gpu|--times|--ram|$ram|--context|$room|-n|$some|-f|long.txt", hide, false, mut log)
+        std.sys.Fs.remove("long.txt") catch { _ => {} }
+        if m.about.experts > 0 {
+            let half = "${std.num.max(150, m.about.bytes / 1048576 / 3)}"
+            let _ = measure("Un tiers du modèle sur la carte, le reste en RAM", own, "run|${m.path}|--gpu|--times|--gpu-ram|$half|--ram|$ram|--warm|--context|2048|-n|$some|-p|$ask", hide, false, mut log)
+        }
+    }
+    if m.about.experts > 0 {
+        for r in ["2000", "8000"] {
+            let _ = measure("Sans la carte, avec $r Mo de RAM pour les experts", own, "run|${m.path}|--times|--ram|$r|-n|$bit|-p|$ask", hide, false, mut log)
+        }
+    }
+    if card { let _ = measure("Ce modèle donne-t-il les mêmes nombres sur la carte et sur le processeur ?", own, "check|${m.path}|--ram|$ram", hide, false, mut log) }
+    if !bench.is_empty() {
+        let mine = hide.to_vec()
+        mine.push(bench[0..bench.len() - leaf(bench).len()].clone())
+        let _ = measure("llama.cpp, même fichier, même nombre de mots", bench, "-m|${m.path}|-ngl|99|-p|512|-n|$few|-r|2", mine, true, mut log)
+    }
+    say("")
+    say("En mots (tokens) par seconde :")
+    say(log.table())
+    say("C'est fini. Envoie le fichier resultat.txt, qui est à côté de ce programme.")
+    0
+}
+
+/// The program that measures llama.cpp, if it is on this computer and the person wants to compare.
+fn other() -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let found: Vec<str> = []
+    for d in places() { below(d, { n => n == "llama-bench.exe" || n == "llama-bench" }, mut found) }
+    say("")
+    if found.len() > 0 {
+        say("J'ai trouvé ton llama.cpp. Je mesure aussi le même fichier avec lui, pour comparer ? Entrée : oui, N : non.")
+        return if typed().lower().starts_with("n") { "" } else { found[0].clone() }
+    }
+    say("Pour comparer avec llama.cpp, dépose ici son programme llama-bench.exe. Entrée seule : passer.")
+    let answer = typed()
+    if leaf(answer).lower().starts_with("llama-bench") { answer } else { "" }
+}
+
+/// The list of models on this computer, for `llm-lab find`.
+pub fn list() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let others: u64 = 0
+    for f in models(places(), mut others) {
+        let a = f.about
+        say("${f.path}\n    ${a.name}, ${a.arch}, ${a.types}, ${a.bytes / 1000000} MB in ${a.parts} file${if a.parts > 1 { "s" } else { "" }}")
+    }
+    if others > 0 { say("$others more of kinds that llm-lab can't read yet") }
+}

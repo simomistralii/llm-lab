@@ -41,7 +41,8 @@ fn short(x: f64) -> str { if x == x.floor() { "${x.to_i64()}" } else { "$x" } }
 /// numbers it takes.
 struct Opt { name: str, value: bool, commands: str, gpu: Option<bool>, range: Option<(f64, f64)> }
 
-const OPTIONS: [Opt; 19] = [
+const OPTIONS: [Opt; 20] = [
+    Opt { name: "--short", value: false, commands: "trial", gpu: .None, range: .None },
     Opt { name: "-p", value: true, commands: "run", gpu: .None, range: .None },
     Opt { name: "-f", value: true, commands: "run", gpu: .None, range: .None },
     Opt { name: "-n", value: true, commands: "run", gpu: .None, range: .Some((1.0, 1000000000.0)) },
@@ -95,6 +96,10 @@ fn validate(args: [str]) fails { Usage } {
             i += 1
         }
     }
+    if command == "find" || command == "trial" {
+        if found > (if command == "trial" { 1 } else { 0 }) { fail Usage { message: "usage: llm-lab $command${if command == "trial" { " [model.gguf]" } else { "" }}" } }
+        return
+    }
     if found != files || args[1].starts_with("-") { fail Usage { message: if files == 2 { "usage: llm-lab pack model.gguf model.llm" } else { "usage: llm-lab $command model.llm [options]" } } }
     let gpu = command == "check" || has(args, "--gpu")
     for s in seen {
@@ -123,7 +128,10 @@ fn limits(args: [str]) -> llmlab.model.Limits {
 @repr(C) @derive(Copy) pub struct MemoryStatus { size: u32, load: u32, total: u64, free: u64, page: u64, page_free: u64, virtual: u64, virtual_free: u64, extended: u64 }
 
 /// How much RAM the computer has, or 0 if that can't be found out.
-fn total_memory() -> u64 needs { std.sys.Fs, llmlab.cuda.Win } {
+/// The version of the program.
+pub const VERSION: str = "0.3.0"
+
+pub fn total_memory() -> u64 needs { std.sys.Fs, llmlab.cuda.Win } {
     match std.os.target() {
         .Windows => {
             let m = MemoryStatus { size: 64, load: 0, total: 0, free: 0, page: 0, page_free: 0, virtual: 0, virtual_free: 0, extended: 0 }
@@ -356,16 +364,18 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
 
 const HELP: str = "llm-lab runs large language models that don't fit in memory.
 
-  llm-lab pack model.gguf model.llm    make a packed model from a GGUF file
-  llm-lab run model.llm -p TEXT        answer TEXT
-  llm-lab check model.llm              compare the NVIDIA card with the processor
+  llm-lab run model.gguf -p TEXT       answer TEXT (for a model in several files, name the first)
+  llm-lab find                         list the GGUF models on this computer
+  llm-lab check model.gguf             compare the NVIDIA card with the processor
+  llm-lab trial [model.gguf]           measure a model in several ways and write resultat.txt (in French)
+  llm-lab pack model.gguf model.llm    make a copy that opens faster and suits a model larger than the RAM
 
 Options of run:
   -p TEXT, -f FILE     the prompt
   --raw                continue the prompt instead of answering it
   -n N                 tokens to write at most (256)
   --temp T, --seed N   randomness (0: always the most likely token)
-  --guess N            try up to N tokens that followed the same words earlier (0)
+  --guess N            try up to N tokens ahead (3 for Qwen4 with --gpu, 0 for others)
   --ram MB             memory for experts (4096)
   --warm               fill that memory before the first token
   --half-life N        tokens after which a use of an expert counts half (256)
@@ -420,10 +430,10 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
     std.sys.Stdio.eprintln("the GPU works")
 }
 
-fn run(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, llmlab.cuda.Driver, llmlab.cuda.Unix, llmlab.cuda.Win }
+fn run(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.tasks.Tasks, llmlab.cuda.Driver, llmlab.cuda.Unix, llmlab.cuda.Win }
 fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
     if args.len() == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" { std.sys.Stdio.write_out(HELP)?; return }
-    match args[0] { "pack" | "run" | "check" | "logits" | "tokens" => {}, _ => fail Usage { message: "there is no command ${args[0]}: see llm-lab --help" } }
+    match args[0] { "pack" | "run" | "check" | "logits" | "tokens" | "find" | "trial" => {}, _ => fail Usage { message: "there is no command ${args[0]}: see llm-lab --help" } }
     validate(args)?
     match args[0] {
         "pack" => {
@@ -431,6 +441,8 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
         }
         "run" => { generate(args)? }
         "check" => { check(args)? }
+        "find" => llmlab.trial.list(),
+        "trial" => { if llmlab.trial.run(if args.len() > 1 && !args[1].starts_with("--") { args[1].clone() } else { "" }, has(args, "--short")) != 0 { fail Usage { message: "the trial ended early" } } }
         "logits" => {
             let ids = parse_ids(option(args, "--tokens", ""))?
             let m = llmlab.model.open(args[1])?

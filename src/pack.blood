@@ -544,6 +544,69 @@ fn Writer.put(mut w: Writer, b: [u8]) -> Piece needs { std.sys.Fs } fails { std.
     Piece { at, len: b.len() }
 }
 
+/// What a GGUF file says about itself, to choose one.
+pub struct About {
+    name: str,
+    arch: str,
+    /// `model`, or what else such files are: `mmproj`, `adapter`, `imatrix`.
+    kind: str,
+    /// Whether this program can run it, as far as the first look shows.
+    known: bool,
+    /// Why not, or nothing.
+    why: str,
+    /// The formats that most of its bytes have.
+    types: str,
+    bytes: u64,
+    parts: u64,
+    experts: u64,
+    /// Whether it has a layer that guesses ahead.
+    ahead: bool,
+}
+
+pub fn About.empty() -> About { About { name: "", arch: "", kind: "", known: false, why: "", types: "", bytes: 0, parts: 0, experts: 0, ahead: false } }
+
+pub fn about(path: str) -> About needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let s = open_gguf(path)?
+    defer s.close()
+    let a = s.text("general.architecture")
+    let kind = s.text("general.type")
+    if kind.is_empty() { kind = if s.tensors.contains("token_embd.weight") { "model" } else { "other" } }
+    let bytes: u64 = 0
+    for f in s.files { bytes += std.sys.Fs.size(f)? }
+    // The table of word pairs is large and has a format of its own, which says little about the rest.
+    let sizes: Map<u32, u64> = Map.new()
+    let most: Vec<(u64, u32)> = []
+    for name in s.names {
+        let t = s.tensors.get(name) catch { _ => continue }
+        if name == "per_layer_token_embd.weight" { continue }
+        sizes.insert(t.elem_type, (sizes.lookup(t.elem_type) ?? 0) + t.len)
+    }
+    let all: u64 = 0
+    for (k, n) in sizes.entries() { most.push((n, k)); all += n }
+    most.sort()
+    let types = ""
+    for i in 0..most.len() {
+        let (n, k) = most[most.len() - 1 - i]
+        if i < 3 && n * 10 >= all { types = if i == 0 { llmlab.repack.name_of(k) } else { "$types + ${llmlab.repack.name_of(k)}" } }
+    }
+    let why = ""
+    try {
+        let c = config(s)?
+        c.check()?
+        for name in s.names { if s.tensors.lookup(name) is .Some(t) { let _ = llmlab.repack.layout(t.elem_type)? } }
+    } catch {
+        Problem { message } => why = message,
+        llmlab.repack.Unsupported { kind } => why = (llmlab.repack.Unsupported { kind }).message(),
+    }
+    // Some files have a path for a name, with folders of the computer that made them.
+    let name = s.text("general.name").replace("\\", "/")
+    if name.contains("/") { let parts = name.split("/"); name = parts[parts.len() - 1].clone() }
+    About {
+        name: if name.is_empty() { "sans nom" } else { name }, known: kind == "model" && why.is_empty(), kind, why: move why, types, bytes, parts: s.files.len(), experts: s.u64_or("$a.expert_count", 0),
+        ahead: s.u64_or("$a.nextn_predict_layers", 0) > 0 && a == "qwen4exp", arch: move a,
+    }
+}
+
 fn config(s: Source) -> Config fails { Problem } {
     let a = s.text("general.architecture")
     let known = match a { "llama" | "qwen2" | "qwen3" | "qwen3moe" | "qwen4exp" | "gpt-oss" => true, _ => false }

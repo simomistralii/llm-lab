@@ -3,11 +3,12 @@
 
 usage: python3 tools/check_messages.py LLM_LAB MODEL.gguf
 """
-import os, subprocess, sys, tempfile
+import os, shutil, subprocess, sys, tempfile
 
 lab, gguf = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 os.chdir(tempfile.mkdtemp())
 subprocess.run([lab, "pack", gguf, "m.llm"], check=True, stderr=subprocess.DEVNULL)
+shutil.copy(gguf, "part-00001-of-00002.gguf")
 run = ["run", "m.llm", "-p", "hi", "-n", "3"]
 CASES = [  # What to run, and what the message has to contain.
     (["fly"], "no command fly"),
@@ -35,7 +36,10 @@ CASES = [  # What to run, and what the message has to contain.
     (["pack", "none.gguf", "x.llm"], "none.gguf: "),
     (["pack", gguf, "none/x.llm"], "none/x.llm.part: "),
     (["run", "none.llm", "-p", "hi"], "none.llm: "),
-    (["run", gguf, "-p", "hi"], "pack"),
+    (["run", "none.gguf", "-p", "hi"], "none.gguf: "),
+    (["run", "part-00001-of-00002.gguf", "-p", "hi"], "part-00002-of-00002.gguf"),
+    (["trial", "a.gguf", "b.gguf"], "usage: llm-lab trial"),
+    (["find", "a.gguf"], "usage: llm-lab find"),
     (["logits", "m.llm", "--tokens", "1,x"], "x isn't a token number"),
     (["logits", "m.llm", "--tokens", "99999"], "no token 99999"),
     (["check", "m.llm", "--raw"], "check doesn't take --raw"),
@@ -48,7 +52,7 @@ for args, want in CASES:
     bad += not ok
     if not ok:
         print(f"{' '.join(args)}\n  gave {r.returncode}: {said[-300:]}\n  but should have said: {want}")
-left = [f for f in os.listdir(".") if f != "m.llm"]
+left = [f for f in os.listdir(".") if f not in ("m.llm", "part-00001-of-00002.gguf")]
 if left:
     bad += 1
     print("left behind:", left)

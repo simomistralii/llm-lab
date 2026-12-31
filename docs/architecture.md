@@ -7,26 +7,35 @@ How a token goes through the program, and where to look in the source. [design.m
 | File | What it does |
 | --- | --- |
 | `src/main.blood` | Commands, options, the loop that writes a reply |
-| `src/pack.blood` | GGUF to packed file, the packed file's header and its checks |
+| `src/pack.blood` | GGUF files, in one or several parts; the packed file, its header and its checks; `Store`, which reads weights from either |
 | `src/repack.blood` | The new order of weights for each format |
 | `src/tokenizer.blood`, `src/unicode.blood` | Text to tokens and back |
 | `src/model.blood` | Layers: attention, dense networks, mixtures of experts, reading of experts |
+| `src/qwen4.blood` | Qwen4's layers on the processor: delta nets, sparse attention, residual streams, the table of word pairs |
 | `src/cache.blood` | Which experts stay in RAM |
 | `src/kv.blood` | The context: keys and values in pieces, and their move to a file |
 | `src/kern.blood`, `src/math.blood` | Kernels for the processor |
 | `src/gpu.blood` | The same layers on an NVIDIA card, and which experts stay there |
+| `src/gpu4.blood` | Qwen4's layers on the card, and its layer that guesses ahead |
 | `src/cuda.blood` | NVIDIA's driver: finding it, and its functions |
+| `src/trial.blood` | `find` and `trial`: looks for models, measures one in several ways |
 | `gpu/kernels.c`, `src/ptx.blood` | The card's programs: source, and what Clang made of it |
 
 ## The packed file
 
 ```
-"LLMLAB01" | length of the header | header (JSON) | … | piece | piece | piece …
+"LLMLAB02" | length of the header | header (JSON) | … | piece | piece | piece …
 ```
 
 Every piece starts at a multiple of 4,096 bytes. The header has the settings (`Config`), the vocabulary's tables (`Vocab`), one `Matrix` for each matrix that every token needs, and one `Experts` for each layer. All experts of a layer have the same size and distance (`stride`), so expert `i` is at `at + i * stride`: gate and up projection as one matrix, then the down projection. One expert is one read.
 
 `Header.check` compares all of it with the file's size and with the shapes that the settings ask for, before anything else is read.
+
+The two digits after `LLMLAB` are the version of this layout. Version 2 added Qwen4; files of version 1 are still read.
+
+## A GGUF file without packing
+
+`pack.describe` makes the same header from a GGUF file, with each matrix as a promise: where its parts are, and how to move them into the new order. `pack` fulfils all of them into a file. `Store` fulfils each when it is asked for: the weights that every token needs at the start, an expert when it is read. That costs some processor time for each expert and three reads instead of one, so a packed file is better when experts keep coming from the SSD. The weights that arrive are the same bytes.
 
 ## The way of a token
 
