@@ -55,6 +55,14 @@ jobs:
           FAKE_CUDA_BACKWARD=1 ./llm-lab check tiny.llm
           ./llm-lab run tiny.llm --raw -p "ROMEO:" -n 60 --gpu --context 1024 --gpu-ram 78 --times
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llm-lab-linux
+          path: |
+            llm-lab
+            LICENSE
+            THIRD-PARTY-NOTICES.md
+
   against-llama-cpp:
     runs-on: ubuntu-24.04
     env:

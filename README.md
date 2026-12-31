@@ -17,7 +17,7 @@ This is an early version, written in a language that is itself early. If a model
 
 ## Compared with llama.cpp
 
-The same 40 tokens with a model of 8.2 GiB, on 4 cores, when Linux gives each program only so much memory:
+Measured with version 0.2. The same 40 tokens with a model of 8.2 GiB, on 4 cores, when Linux gives each program only so much memory:
 
 | Memory | llama.cpp | llm-lab |
 | ---: | ---: | ---: |
@@ -112,9 +112,11 @@ A misspelt option, one given twice, a value out of range or an option that would
 
 `./llm-lab check model.gguf` compares your GPU with your processor on any model, such as the small one in `models`.
 
-### Try it on Windows
+### Try it on Windows or Linux
 
 Every green run under [Actions](https://github.com/simomistralii/llm-lab/actions) has `llm-lab-windows` at the bottom of its page: a zip with the program and `essai.bat`. It checks the card, looks for GGUF models on the computer (or takes one dropped on it), and measures the one that you choose: on the card with and without guesses, with a long prompt, with only a third of it on the card, and without the card. If you have llama.cpp's `llama-bench`, it measures the same file with that too. It downloads and copies nothing. The numbers go to `resultat.txt`, with the model's name and no folder of yours. It speaks French for now.
+
+`llm-lab-linux`, on the same page, has the program for Linux.
 
 ### WSL2
 

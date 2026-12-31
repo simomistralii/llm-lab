@@ -85,6 +85,12 @@ A model with random weights has no real favourites among its experts, so hit rat
 
 These are upper limits. GLM-5.2 with 744 billion weights in 2 bits stays at 1 token per second or less.
 
+### Qwen4 35B-A3B on the card
+
+Also only calculated. In Q4_K_M a token reads about 3.1 GB of weights, which takes 3.5 ms at 896 GB/s: 285 tokens per second at most, if nothing else took time. But the model has many small steps, about 970 launches of a program for each token, and those take an **assumed** 2 to 3 ms. With three guesses and a pass over four tokens, a round would take 9 to 10 ms and give 2.5 tokens if 70% of the guesses are right. How many are right on real text isn't known here. `llm-lab trial` measures all of it.
+
+Q4_K_M needs about 20.6 GiB of the card with 8,192 tokens of context. Q5_K_M and larger files don't fit as a whole, and some experts are then computed by the processor.
+
 ### What 100 tokens per second would take
 
 | Lever | What it does for a 120B model | What it costs |
@@ -105,6 +111,17 @@ With 32 GB of RAM, 100 tokens per second with a 120B model is out of reach: 2.5%
 - Real models. Hugging Face couldn't be reached from there, so all comparisons use small models with random weights and one small model trained for this repository.
 - Kernels that read IQ2 and IQ3 weights from their tables, which would need less memory and fewer reads. Architectures other than those in the README.
 - A kernel for AVX-VNNI. It needs an exact 8-bit multiply-add, which Blood 0.0.28 only has for AVX-512, and a way to choose kernels while the program runs, which Blood doesn't have. Until then the build decides: AVX2 by default, or any x86-64 processor with `BLOOD_CPU=x86-64`.
+
+## Ideas set aside
+
+| Idea | Why not now |
+| --- | --- |
+| A server with an HTTP interface | Useful, but it makes nothing faster, and one conversation at a time is what this engine is built for. After the first runs on real cards |
+| Reading experts before they are needed | It pays off when one layer's experts tell something about the next layer's. Models with random weights have no such pattern, so nothing could be measured here. The trial reports how often experts were in memory and how long the disk was waited for, which says whether it is worth trying |
+| Rounding experts in the cache to fewer bits | It would change the text depending on the memory. Results that don't depend on memory are a rule here |
+| Forgetting parts of a long context | It changes what the model says. Models that were trained for it do it themselves: gpt-oss has its window and Qwen4 chooses the blocks it looks at, and both work |
+| Choosing kernels while the program runs | Blood 0.0.28 can't. There is a build for older processors |
+| Tests with real models in continuous integration | The smallest useful one is several GB for each run. The checks compare every architecture and format with llama.cpp on small models instead |
 
 ## Sources
 
