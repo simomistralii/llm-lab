@@ -45,6 +45,20 @@ fn spill(args: [str]) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.
     if path.is_empty() { .None } else { .Some(std.sys.Fs.open(path, .ReadWriteCreateTrunc)?) }
 }
 
+/// The GPU with the model on it if `--gpu` asks for that, else nothing.
+fn card(args: [str], m: llmlab.model.Model) -> Vec<llmlab.gpu.Gpu>
+needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, llmlab.cuda.Driver, llmlab.cuda.Unix, llmlab.cuda.Win } fails { Usage, llmlab.pack.Problem } {
+    if !has(args, "--gpu") { return [] }
+    let g = llmlab.gpu.open(m, number(args, "--context", 8192.0)?.to_u64(), (number(args, "--gpu-ram", 0.0)? * MB).to_u64())?
+    std.sys.Stdio.eprintln("${g.cuda.name}: ${g.slots.len()} of ${g.here.len()} experts on it")
+    [move g]
+}
+
+fn step(m: llmlab.model.Model, mut g: Vec<llmlab.gpu.Gpu>, mut s: llmlab.model.Session, ids: [u32], all: bool) -> Vec<f32>
+needs { std.sys.Fs, std.tasks.Tasks, llmlab.cuda.Driver } fails { std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
+    if g.len() > 0 { g[0].run(m, mut s, ids, all)? } else { m.run(mut s, ids, all)? }
+}
+
 /// The next token: the best one if `heat` is 0, else a random one, more likely the better it is, among those that
 /// have at least `least` times the chance of the best.
 fn choose(scores: [f32], heat: f32, least: f32, mut r: std.rand.Rng) -> u32 {
@@ -99,7 +113,7 @@ fn ms(ns: u64) -> u64 { ns / 1000000 }
 
 fn speed(n: u64, ns: u64) -> str { std.text.fmt_f64_fixed(n.to_f64() * 1000000000.0 / std.num.max(1, ns).to_f64(), 1) }
 
-fn generate(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+fn generate(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, llmlab.cuda.Driver, llmlab.cuda.Unix, llmlab.cuda.Win }
 fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
     let began = std.perf.now_ns()
     let m = llmlab.model.open(args[1])?
@@ -107,7 +121,8 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
     let t = llmlab.tokenizer.open(m)?
     let s = m.session(limits(args)?, spill(args)?)?
     defer s.close()
-    if has(args, "--warm") { m.warm(mut s)? }
+    let g = card(args, m)?
+    if has(args, "--warm") { if g.len() > 0 { m.warm(mut s, g[0].here)? } else { m.warm(mut s, [])? } }
     let prompt = option(args, "-p", "")
     let file = option(args, "-f", "")
     if !file.is_empty() { prompt = std.text.from_utf8_lossy(std.sys.Fs.read(file)?) }
@@ -120,12 +135,13 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
     let at: u64 = 0
     while at < ids.len() {
         let end = std.num.min(ids.len(), at + batch)
-        scores = m.run(mut s, ids[at..end], false)?
+        scores = step(m, mut g, mut s, ids[at..end], false)?
         at = end
     }
     let read = std.perf.now_ns()
     let (hits, misses) = (s.cache.hits, s.cache.misses)
     let spent = s.times
+    let (waited, helped) = if g.len() > 0 { (g[0].waited, g[0].helped) } else { (0u64, 0u64) }
     let count = number(args, "-n", 256.0)?.to_u64()
     let heat = number(args, "--temp", 0.0)?.to_f32()
     let r = std.rand.seeded(number(args, "--seed", 1.0)?.to_u64())
@@ -146,7 +162,7 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
         std.sys.Stdio.write_out(held.view_of()[0..ready])?
         held.consume(ready)
         if made == count { break }
-        let all = m.run(mut s, batch, true)?
+        let all = step(m, mut g, mut s, batch, true)?
         let size = all.len() / batch.len()
         let i: u64 = 0
         next = choose(all[0..size], heat, 0.05, mut r)
@@ -168,42 +184,87 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
     std.sys.Stdio.eprintln("prompt: $asked tokens, ${speed(asked, read - opened)} per second")
     if made > 1 { std.sys.Stdio.eprintln("reply: $made tokens, ${speed(made - 1, done - read)} per second") }
     if guessed > 0 { std.sys.Stdio.eprintln("guesses: $right of $guessed right") }
-    if has(args, "--times") {
+    if has(args, "--times") && g.len() > 0 {
+        std.sys.Stdio.eprintln("reply: ${ms(done - read)} ms, of which ${ms(g[0].waited - waited)} ms waiting for the GPU and ${ms(g[0].helped - helped)} ms for experts on the processor")
+    } else if has(args, "--times") {
         std.sys.Stdio.eprintln("prompt: attention ${ms(spent.attention)} ms, network ${ms(spent.network)} ms, output ${ms(spent.output)} ms")
         std.sys.Stdio.eprintln("reply: attention ${ms(s.times.attention - spent.attention)} ms, network ${ms(s.times.network - spent.network)} ms, output ${ms(s.times.output - spent.output)} ms")
     }
+    if g.len() > 0 && g[0].misses > 0 { std.sys.Stdio.eprintln("${g[0].hits * 100 / (g[0].hits + g[0].misses)}% of the experts were on the GPU, ${g[0].moved} moved to it") }
     let (h, w) = (s.cache.hits - hits, s.cache.misses - misses)
     if h + w > 0 { std.sys.Stdio.eprintln("experts while replying: ${h * 100 / (h + w)}% were in memory, ${s.cache.read / 1048576} MB read in all, ${ms(s.times.waiting)} ms waited for the disk") }
 }
 
-fn run(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+/// Runs the same tokens on the processor and on the GPU, and says how far the scores are apart.
+fn check(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, llmlab.cuda.Driver, llmlab.cuda.Unix, llmlab.cuda.Win }
 fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
-    if args.len() < 2 { fail Usage { message: "usage: llm-lab pack|run|logits|tokens ... (see README.md)" } }
+    let m = llmlab.model.open(args[1])?
+    defer m.close()
+    let r = std.rand.seeded(1)
+    let ids: Vec<u32> = []
+    for _ in 0..100u64 { ids.push((r.unit() * std.num.min(m.head.config.vocab, 1000).to_f64()).to_u32()) }
+    let a = m.session(limits(args)?, .None)?
+    defer a.close()
+    let b = m.session(limits(args)?, .None)?
+    defer b.close()
+    let g: Vec<llmlab.gpu.Gpu> = [llmlab.gpu.open(m, 256, (number(args, "--gpu-ram", 0.0)? * MB).to_u64())?]
+    std.sys.Stdio.eprintln("${g[0].cuda.name}: ${g[0].slots.len()} of ${g[0].here.len()} experts on it")
+    let one = m.run(mut a, ids, true)?
+    let two = g[0].run(m, mut b, ids[0..90], true)?
+    for i in 90..ids.len() { two.append_copy(g[0].run(m, mut b, ids[i..i + 1], true)?) }
+    let size = one.len() / ids.len()
+    let same: u64 = 0
+    let off: f64 = 0.0
+    let all: f64 = 0.0
+    for t in 0..ids.len() {
+        let (x, y) = (one[t * size..(t + 1) * size], two[t * size..(t + 1) * size])
+        let mean: f64 = 0.0
+        for v in x { mean += v.to_f64() / size.to_f64() }
+        for i in 0..size {
+            off += (x[i].to_f64() - y[i].to_f64()) * (x[i].to_f64() - y[i].to_f64())
+            all += (x[i].to_f64() - mean) * (x[i].to_f64() - mean)
+        }
+        let z = std.rand.seeded(1)
+        if choose(x, 0.0, 0.0, mut z) == choose(y, 0.0, 0.0, mut z) { same += 1 }
+    }
+    let error = (off / all).sqrt()
+    std.sys.Stdio.eprintln("the GPU and the processor differ by ${std.text.fmt_f64_fixed(error * 100.0, 2)}%, and choose the same token $same times of ${ids.len()}")
+    // The processor rounds to 8 bits and the GPU doesn't, which makes 1 to 5%. A wrong program makes far more. Not a number fails too.
+    if !(error < 0.1) { fail llmlab.pack.Problem { message: "the GPU computes something wrong" } }
+    std.sys.Stdio.eprintln("the GPU works")
+}
+
+fn run(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, llmlab.cuda.Driver, llmlab.cuda.Unix, llmlab.cuda.Win }
+fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
+    if args.len() < 2 { fail Usage { message: "usage: llm-lab pack|run|check|logits|tokens ... (see README.md)" } }
     match args[0] {
         "pack" => {
             if args.len() < 3 { fail Usage { message: "usage: llm-lab pack model.gguf model.llm" } }
             let _ = llmlab.pack.convert(args[1], args[2])?
         }
         "run" => { generate(args)? }
+        "check" => { check(args)? }
         "logits" => {
             let ids = parse_ids(option(args, "--tokens", ""))?
             let m = llmlab.model.open(args[1])?
             defer m.close()
             let s = m.session(limits(args)?, spill(args)?)?
             defer s.close()
+            let g = card(args, m)?
             let batch = number(args, "--batch", 512.0)?.to_u64()
             let out = std.bytes.Bytes.new()
             let at: u64 = 0
             let began = std.perf.now_ns()
             while at < ids.len() {
                 let end = std.num.min(ids.len(), at + batch)
-                for x in m.run(mut s, ids[at..end], true)? { out.push_u32_le(x.to_bits()) }
+                for x in step(m, mut g, mut s, ids[at..end], true)? { out.push_u32_le(x.to_bits()) }
                 at = end
             }
             let took = std.perf.now_ns() - began
             std.sys.Stdio.write_out(out.view_of())?
             std.sys.Stdio.eprintln("${ids.len()} tokens in ${ms(took)} ms")
             std.sys.Stdio.eprintln("experts: ${s.cache.hits} hits, ${s.cache.misses} misses; context pieces on disk: ${s.kv.away}")
+            if g.len() > 0 { std.sys.Stdio.eprintln("GPU: ${g[0].hits} hits, ${g[0].misses} misses, ${g[0].moved} moved") }
         }
         "tokens" => {
             // One line of token numbers for each text, which end with a zero byte.
@@ -227,7 +288,7 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.Unsafe, std.sys.Host, std.tasks.PoolTasks, llmlab.cuda.Driver, llmlab.cuda.Unix, llmlab.cuda.Win } {
         try { run(std.os.args())?; 0 } catch {
             Usage { message } => report(message),
             llmlab.pack.Problem { message } => report(message),

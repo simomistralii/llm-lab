@@ -100,6 +100,13 @@ pub fn Header.find(h: Header, name: str) -> Option<u64> {
     .None
 }
 
+/// Room for any expert. Layers can differ, because a file may keep some of them with more bits.
+pub fn Header.stride(h: Header) -> u64 {
+    let most: u64 = 0
+    for e in h.experts { most = std.num.max(most, e.stride) }
+    most
+}
+
 /// Reads exactly `len` bytes.
 pub fn read(fd: std.os.Fd, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let b = std.bytes.Bytes.with_capacity(len)
@@ -192,12 +199,14 @@ fn config(s: Source) -> Config fails { Problem } {
     if experts > 0 && a != "qwen3moe" && a != "gpt-oss" { fail Problem { message: "a mixture of experts in $a isn't supported yet" } }
     let ff = s.u64_or("$a.feed_forward_length", 0)
     let used = s.u64_or("$a.expert_used_count", 0)
+    let wide: u64 = 0
+    if experts > 0 { wide = (s.tensors.get("blk.0.ffn_gate_exps.weight") catch { _ => fail Problem { message: "the model has no blk.0.ffn_gate_exps.weight" } }).dims[1] }
     Config {
         layers: s.need(a, "block_count")?, embd, heads,
         kv_heads: s.u64_or("$a.attention.head_count_kv", heads),
         head_dim: s.u64_or("$a.attention.key_length", embd / heads),
         ff, vocab: vocab.dims[1], experts, experts_used: used,
-        expert_ff: s.u64_or("$a.expert_feed_forward_length", if used > 0 { ff / used } else { 0 }),
+        expert_ff: wide,
         rms_eps: (gguf.get_f32(s.head, "$a.attention.layer_norm_rms_epsilon") ?? 0.000001).to_f64(),
         rope_base: (gguf.get_f32(s.head, "$a.rope.freq_base") ?? 10000.0).to_f64(),
         yarn: if scaling == "yarn" { factor } else { 0.0 },

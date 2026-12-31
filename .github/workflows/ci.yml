@@ -2,6 +2,7 @@ name: ci
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
 permissions:
   contents: read
@@ -20,6 +21,11 @@ jobs:
       - run: blood check
       - run: blood test --engine native
       - run: blood build --lto=thin -o llm-lab
+      - name: The GPU's programs are the compiled gpu/kernels.c
+        run: |
+          sudo apt-get install -y --no-install-recommends clang-18 >/dev/null
+          CLANG=clang-18 sh gpu/build.sh
+          git diff --exit-code src/ptx.blood
       - name: The test model writes the recorded text
         run: |
           ./llm-lab pack models/tiny-shakespeare-moe-Q4_0.gguf tiny.llm
@@ -32,3 +38,58 @@ jobs:
           ./llm-lab run tiny.llm --raw -p "ROMEO:" -n 900 --guess 8 > guess.txt
           cmp full.txt little.txt
           cmp full.txt guess.txt
+      - name: The GPU part gives the same scores, on a pretended GPU
+        run: |
+          mkdir fake
+          cc -O2 -mavx2 -mfma -mf16c -fopenmp -shared -fPIC -o fake/libcuda.so.1 gpu/fake_cuda.c -lm
+          export LD_LIBRARY_PATH=$PWD/fake
+          ./llm-lab check tiny.llm
+          ./llm-lab run tiny.llm --raw -p "ROMEO:" -n 60 --gpu --context 1024 --gpu-ram 76 --times
+
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      BLOOD_VERSION: 0.0.28
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP/install.ps1"
+          pwsh -File "$env:RUNNER_TEMP/install.ps1" -Version $env:BLOOD_VERSION
+          "$env:LOCALAPPDATA/Programs/Blood/bin" >> $env:GITHUB_PATH
+      - run: blood build --lto=thin -o llm-lab.exe
+      - name: The test model writes the recorded text
+        shell: bash
+        run: |
+          ./llm-lab.exe pack models/tiny-shakespeare-moe-Q4_0.gguf tiny.llm
+          ./llm-lab.exe run tiny.llm --raw -p "ROMEO:" -n 60 | tr -d '\r' | tee reply.txt
+          diff --strip-trailing-cr reply.txt models/tiny-shakespeare-reply.txt
+          ./llm-lab.exe run tiny.llm --raw -p "ROMEO:" -n 900 > full.txt
+          ./llm-lab.exe run tiny.llm --raw -p "ROMEO:" -n 900 --ram 1 --context-ram 0 --context-file context.tmp > little.txt
+          cmp full.txt little.txt
+      - name: The GPU part gives the same scores, on a pretended GPU
+        shell: bash
+        run: |
+          clang -O2 -mavx2 -mfma -mf16c -shared -o nvcuda.dll gpu/fake_cuda.c
+          ./llm-lab.exe check tiny.llm
+          ./llm-lab.exe run tiny.llm --raw -p "ROMEO:" -n 60 --gpu --context 1024 --gpu-ram 76 --times
+          rm nvcuda.dll
+      - name: Put the trial together
+        run: |
+          New-Item -ItemType Directory llm-lab-windows | Out-Null
+          Copy-Item llm-lab.exe, tiny.llm, windows/essai.bat, LICENSE, THIRD-PARTY-NOTICES.md llm-lab-windows
+          Compress-Archive llm-lab-windows llm-lab-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llm-lab-windows
+          path: llm-lab-windows
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME llm-lab-windows.zip --title $env:GITHUB_REF_NAME --generate-notes

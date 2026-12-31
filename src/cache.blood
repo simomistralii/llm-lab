@@ -33,12 +33,17 @@ pub fn Cache.new(experts: u64, capacity: u64, half_life: f64) -> Cache {
 /// `n` more tokens passed.
 pub fn Cache.tick(mut c: Cache, n: u64) { c.clock += n.to_f64() / c.half_life }
 
-/// Notes that `uses` tokens want an expert, and says whether it is here.
-pub fn Cache.want(mut c: Cache, expert: u64, uses: u64) -> bool {
+/// Notes that `uses` tokens use an expert, wherever it is.
+pub fn Cache.notice(mut c: Cache, expert: u64, uses: u64) {
     let old = c.heat[expert]
     let now = c.clock + uses.to_f64().log2()
     let (high, low) = if old > now { (old, now) } else { (now, old) }
     c.heat[expert] = if high - low > 50.0 { high } else { high + (1.0 + std.f64.exp2(low - high)).log2() }
+}
+
+/// Notes that `uses` tokens want an expert, and says whether it is here.
+pub fn Cache.want(mut c: Cache, expert: u64, uses: u64) -> bool {
+    c.notice(expert, uses)
     let here = c.at[expert] != NOWHERE
     if here { c.hits += 1 } else { c.misses += 1 }
     here
@@ -65,4 +70,13 @@ pub fn Cache.offer(mut c: Cache, expert: u64, move bytes: std.bytes.Bytes) -> st
     c.slots[cold].expert = expert.to_u32()
     std.mem.swap(mut c.slots[cold].bytes, mut spare)
     move spare
+}
+
+/// Puts the bytes of `old` in the place of `expert`, which went elsewhere.
+pub fn Cache.exchange(mut c: Cache, expert: u64, old: u64, move bytes: std.bytes.Bytes) {
+    let slot = c.at[expert]
+    c.at[expert] = NOWHERE
+    c.at[old] = slot
+    c.slots[slot.to_u64()].expert = old.to_u32()
+    c.slots[slot.to_u64()].bytes = move bytes
 }

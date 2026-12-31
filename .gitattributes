@@ -1,1 +1,2 @@
 * text=auto eol=lf
+windows/*.bat text eol=crlf

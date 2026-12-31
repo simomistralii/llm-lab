@@ -213,7 +213,7 @@ pub fn Model.session(m: Model, l: Limits, move spill: Option<std.os.Fd>) -> Sess
     let slots: u64 = 0
     let round = ROUND
     if c.experts > 0 {
-        let size = m.head.experts[0].stride
+        let size = m.head.stride()
         let all = l.experts / size
         if all < 2 {
             if move spill is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
@@ -278,23 +278,23 @@ fn norms(x: [f32], w: [f32], eps: f32) -> Vec<f32> {
     out
 }
 
-/// Runs `tokens` after what the session already holds. The result has the scores of the last token, or of every token if `all`.
-pub fn Model.run(m: Model, mut s: Session, tokens: [u32], all: bool) -> Vec<f32>
-needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
+/// The embeddings of tokens, which stay on the disk because few are needed.
+pub fn Model.embed(m: Model, tokens: [u32]) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
     let c = m.head.config
-    let n = tokens.len()
     let e = c.embd
-    let eps = c.rms_eps.to_f32()
-    let h: Vec<f32> = Vec.filled(n * e, 0.0)
+    let h: Vec<f32> = Vec.filled(tokens.len() * e, 0.0)
     let row = llmlab.repack.row_bytes(m.head.embd_kind, e)?
-    for i in 0..n {
+    for i in 0..tokens.len() {
         if tokens[i].to_u64() >= c.vocab { fail llmlab.pack.Problem { message: "there is no token ${tokens[i]}" } }
         let b = llmlab.pack.read(m.fd, m.head.embd.at + tokens[i].to_u64() * row, row)?
         llmlab.repack.to_f32(m.head.embd_kind, b.view_of(), mut h.items.slice_mut(i * e, (i + 1) * e))?
     }
-    let first = s.kv.len
-    s.kv.grow(n)
-    s.cache.tick(n)
+    h
+}
+
+/// The cosines and then the sines by which the pairs of a head turn, for `n` positions.
+pub fn Model.turned(m: Model, first: u64, n: u64) -> Vec<f32> {
+    let c = m.head.config
     let half = c.head_dim / 2
     let cs: Vec<f32> = Vec.filled(n * c.head_dim, 0.0)
     for i in 0..n {
@@ -304,6 +304,21 @@ needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Probl
             cs[i * c.head_dim + half + j] = (a.sin() * c.yarn_size).to_f32()
         }
     }
+    cs
+}
+
+/// Runs `tokens` after what the session already holds. The result has the scores of the last token, or of every token if `all`.
+pub fn Model.run(m: Model, mut s: Session, tokens: [u32], all: bool) -> Vec<f32>
+needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
+    let c = m.head.config
+    let n = tokens.len()
+    let e = c.embd
+    let eps = c.rms_eps.to_f32()
+    let h = m.embed(tokens)?
+    let first = s.kv.len
+    s.kv.grow(n)
+    s.cache.tick(n)
+    let cs = m.turned(first, n)
     for l in 0..c.layers {
         let layer = m.layers[l]
         let t0 = std.perf.now_ns()
@@ -424,10 +439,10 @@ needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Probl
 }
 
 /// One use of an expert: a token, its place among the token's experts, and its weight.
-@derive(Copy) struct Use { token: u32, rank: u32, by: f32 }
+@derive(Copy) pub struct Use { token: u32, rank: u32, by: f32 }
 
 /// An expert on its way from the disk.
-struct Load { expert: u64, bytes: std.bytes.Bytes }
+pub struct Load { expert: u64, bytes: std.bytes.Bytes }
 
 /// Reads several experts at once, and says whether that worked.
 fn fetch(fd: std.os.Fd, ex: llmlab.pack.Experts, mut loads: Vec<Load>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
@@ -473,6 +488,17 @@ needs { std.sys.Fs, std.tasks.Tasks } fails { llmlab.pack.Problem } {
     // Every result has its own place and they are added in the same order each time, so the numbers don't depend on
     // which experts were in memory.
     let parts: Vec<f32> = Vec.filled(n * k * e, 0.0)
+    m.apply(mut s, l, uses, x, mut parts)?
+    let out: Vec<f32> = Vec.filled(n * e, 0.0)
+    for t in 0..n { for i in 0..k { llmlab.math.add_scaled(mut out.items.slice_mut(t * e, (t + 1) * e), parts[(t * k + i) * e..(t * k + i + 1) * e], 1.0) } }
+    out
+}
+
+/// Computes experts for the tokens that use them and adds the weighted results to their places in `parts`.
+pub fn Model.apply(m: Model, mut s: Session, l: u64, uses: [Vec<Use>], x: [f32], mut parts: Vec<f32>)
+needs { std.sys.Fs, std.tasks.Tasks } fails { llmlab.pack.Problem } {
+    let c = m.head.config
+    let ex = m.head.experts[l]
     let here: Vec<u64> = []
     let away: Vec<u64> = []
     for i in 0..c.experts {
@@ -485,7 +511,7 @@ needs { std.sys.Fs, std.tasks.Tasks } fails { llmlab.pack.Problem } {
     while turn_no == 0 || next < away.len() || ready.len() > 0 {
         let loads: Vec<Load> = []
         while next < away.len() && loads.len() < s.per_round {
-            loads.push(Load { expert: away[next], bytes: s.spare.pop() ?? std.bytes.Bytes.with_capacity(ex.stride) })
+            loads.push(Load { expert: away[next], bytes: s.spare.pop() ?? std.bytes.Bytes.with_capacity(m.head.stride()) })
             next += 1
         }
         let read: Vec<Load> = []
@@ -513,13 +539,18 @@ needs { std.sys.Fs, std.tasks.Tasks } fails { llmlab.pack.Problem } {
         ready = move read
         turn_no += 1
     }
-    let out: Vec<f32> = Vec.filled(n * e, 0.0)
-    for t in 0..n { for i in 0..k { llmlab.math.add_scaled(mut out.items.slice_mut(t * e, (t + 1) * e), parts[(t * k + i) * e..(t * k + i + 1) * e], 1.0) } }
-    out
 }
 
-/// Fills the memory for experts before they are asked for, layer by layer, starting with the lowest numbers.
-pub fn Model.warm(m: Model, mut s: Session) needs { std.sys.Fs, std.tasks.Tasks } fails { llmlab.pack.Problem } {
+/// Reads experts `from..from + n` of a layer.
+pub fn Model.fetch_some(m: Model, l: u64, from: u64, n: u64) -> Vec<Load> needs { std.sys.Fs, std.tasks.Tasks } fails { llmlab.pack.Problem } {
+    let loads: Vec<Load> = []
+    for i in from..from + n { loads.push(Load { expert: i, bytes: std.bytes.Bytes.with_capacity(m.head.stride()) }) }
+    if !fetch(m.fd, m.head.experts[l], mut loads) { fail llmlab.pack.Problem { message: "the experts can't be read" } }
+    move loads
+}
+
+/// Fills the memory for experts before they are asked for, layer by layer, without those for which `have` has something.
+pub fn Model.warm(m: Model, mut s: Session, have: [u64]) needs { std.sys.Fs, std.tasks.Tasks } fails { llmlab.pack.Problem } {
     let c = m.head.config
     let room = s.cache.capacity - s.cache.slots.len()
     let each = if c.layers > 0 { (room + c.layers - 1) / c.layers } else { 0 }
@@ -527,7 +558,8 @@ pub fn Model.warm(m: Model, mut s: Session) needs { std.sys.Fs, std.tasks.Tasks 
         let loads: Vec<Load> = []
         for i in 0..c.experts {
             if loads.len() >= std.num.min(each, room) { break }
-            if s.cache.at[l * c.experts + i] == llmlab.cache.NOWHERE { loads.push(Load { expert: i, bytes: std.bytes.Bytes.with_capacity(m.head.experts[l].stride) }) }
+            if have.len() > 0 && have[l * c.experts + i] != 0 { continue }
+            if s.cache.at[l * c.experts + i] == llmlab.cache.NOWHERE { loads.push(Load { expert: i, bytes: std.bytes.Bytes.with_capacity(m.head.stride()) }) }
         }
         room -= loads.len()
         if !fetch(m.fd, m.head.experts[l], mut loads) { fail llmlab.pack.Problem { message: "the experts can't be read" } }

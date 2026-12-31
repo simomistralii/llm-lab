@@ -1,0 +1,182 @@
+/// NVIDIA's driver, looked for when the program runs, so that computers without one can run it too.
+///
+/// This is the only part of the program that calls foreign code, and it calls nothing but the driver. No CUDA toolkit is needed.
+namespace llmlab.cuda
+
+/// How to find the driver on Linux.
+@target(os: "linux")
+pub shareable extern service Unix {
+    fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn find(library: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+}
+
+/// How to find it on Windows.
+@target(os: "windows")
+pub shareable extern service Win {
+    fn open(path: std.ffi.CStr) -> u64 = "LoadLibraryA";
+    fn find(library: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+}
+
+/// How to call the driver's functions by address. Each returns 0 or the number of an error.
+pub shareable extern service Driver {
+    fn copy(to: u64, @ptr from: [u64], size: u64) -> u64 = "memcpy";
+    @indirect fn plain(f: u64) -> i32;
+    @indirect fn flags(f: u64, a: u32) -> i32;
+    @indirect fn give(f: u64, a: u64) -> i32;
+    @indirect fn get_i32(f: u64, mut out: i32, a: i32) -> i32;
+    @indirect fn get_of(f: u64, mut out: u64, a: i32) -> i32;
+    @indirect fn get_for(f: u64, mut out: u64, a: u64) -> i32;
+    @indirect fn get_two(f: u64, mut a: u64, mut b: u64) -> i32;
+    @indirect fn load(f: u64, mut out: u64, @ptr text: [u8]) -> i32;
+    @indirect fn program(f: u64, mut out: u64, module: u64, @ptr name: [u8]) -> i32;
+    @indirect fn name(f: u64, @ptr mut out: [u8], size: i32, device: i32) -> i32;
+    @indirect fn write(f: u64, to: u64, @ptr d: [u8], size: u64) -> i32;
+    @indirect fn write_f32(f: u64, to: u64, @ptr d: [f32], size: u64) -> i32;
+    @indirect fn write_u64(f: u64, to: u64, @ptr d: [u64], size: u64) -> i32;
+    @indirect fn read(f: u64, @ptr mut d: [u8], from: u64, size: u64) -> i32;
+    @indirect fn read_f32(f: u64, @ptr mut d: [f32], from: u64, size: u64) -> i32;
+    @indirect fn read_u32(f: u64, @ptr mut d: [u32], from: u64, size: u64) -> i32;
+    @indirect fn launch(f: u64, program: u64, x: u32, y: u32, z: u32, tx: u32, ty: u32, tz: u32, shared: u32, stream: u64, args: u64, extra: u64) -> i32;
+}
+
+fn library() -> u64 needs { Unix, Win } {
+    match std.os.target() {
+        .Windows => Win.open(c"nvcuda.dll"),
+        .Linux => Unix.open(c"libcuda.so.1", 2),
+        _ => 0,
+    }
+}
+
+fn address(library: u64, name: std.ffi.CStr) -> u64 needs { Unix, Win } {
+    match std.os.target() { .Windows => Win.find(library, name), .Linux => Unix.find(library, name), _ => 0 }
+}
+
+/// The most arguments of a program.
+const ARGS: u64 = 16
+
+/// Threads of a block, as gpu/kernels.c has it.
+const BLOCK: u64 = 256
+
+/// A GPU that is ready to work. All addresses are plain numbers, and the driver frees everything when the program ends.
+pub struct Cuda {
+    name: str,
+    memory: u64,
+    /// Bytes that were free when the program started.
+    free: u64,
+    /// The driver ties the GPU to the thread that calls, and work can move between threads.
+    context: u64,
+    attach: u64,
+    reserve: u64,
+    write: u64,
+    read: u64,
+    launch: u64,
+    wait: u64,
+    args: u64,
+    programs: Vec<u64>,
+}
+
+fn check(what: str, code: i32) fails { llmlab.pack.Problem } {
+    if code != 0 { fail llmlab.pack.Problem { message: if code == 2 { "the GPU has no memory left for $what" } else { "$what failed on the GPU: CUDA error $code" } } }
+}
+
+fn found(library: u64, name: std.ffi.CStr) -> u64 needs { Unix, Win } fails { llmlab.pack.Problem } {
+    let f = address(library, name)
+    if f == 0 { fail llmlab.pack.Problem { message: "NVIDIA's driver is too old: update it" } }
+    f
+}
+
+fn ended(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(text))
+    out.push(0)
+    out
+}
+
+/// Takes the first GPU and has the driver compile the programs for it.
+pub fn open() -> Cuda needs { Unix, Win, Driver } fails { llmlab.pack.Problem } {
+    let l = library()
+    if l == 0 { fail llmlab.pack.Problem { message: "there is no NVIDIA driver on this computer" } }
+    check("starting", Driver.flags(found(l, c"cuInit")?, 0))?
+    let device: i32 = 0
+    check("finding the GPU", Driver.get_i32(found(l, c"cuDeviceGet")?, mut device, 0))?
+    let name: Vec<u8> = Vec.filled(256, 0)
+    check("the name", Driver.name(found(l, c"cuDeviceGetName")?, mut name, 256, device))?
+    let context: u64 = 0
+    check("starting", Driver.get_of(found(l, c"cuDevicePrimaryCtxRetain")?, mut context, device))?
+    let attach = found(l, c"cuCtxSetCurrent")?
+    check("starting", Driver.give(attach, context))?
+    let (free, memory) = (0u64, 0u64)
+    check("the memory", Driver.get_two(found(l, c"cuMemGetInfo_v2")?, mut free, mut memory))?
+    let text: Vec<u8> = []
+    for part in llmlab.ptx.TEXT { text.push_bytes(std.bytes.of_str(part)) }
+    text.push(0)
+    let module: u64 = 0
+    check("compiling", Driver.load(found(l, c"cuModuleLoadData")?, mut module, text))?
+    let programs: Vec<u64> = []
+    for n in llmlab.ptx.NAMES {
+        let f: u64 = 0
+        check("finding $n", Driver.program(found(l, c"cuModuleGetFunction")?, mut f, module, ended(n)))?
+        programs.push(f)
+    }
+    // The driver wants a list of addresses of arguments. Both live in memory that it gives.
+    let args: u64 = 0
+    check("arguments", Driver.get_for(found(l, c"cuMemAllocHost_v2")?, mut args, ARGS * 16))?
+    let places: Vec<u64> = []
+    for i in 0..ARGS { places.push(args + i * 8) }
+    let _ = Driver.copy(args + ARGS * 8, places, ARGS * 8)
+    let end: u64 = 0
+    while end < name.len() && name[end] != 0 { end += 1 }
+    Cuda {
+        name: std.text.from_utf8_lossy(name[0..end]), memory, free, context, attach,
+        reserve: found(l, c"cuMemAlloc_v2")?, write: found(l, c"cuMemcpyHtoD_v2")?, read: found(l, c"cuMemcpyDtoH_v2")?,
+        launch: found(l, c"cuLaunchKernel")?, wait: found(l, c"cuCtxSynchronize")?, args, programs: move programs,
+    }
+}
+
+fn Cuda.here(c: Cuda) needs { Driver } fails { llmlab.pack.Problem } { check("starting", Driver.give(c.attach, c.context))? }
+
+pub fn Cuda.reserve(c: Cuda, what: str, bytes: u64) -> u64 needs { Driver } fails { llmlab.pack.Problem } {
+    let at: u64 = 0
+    c.here()?
+    check(what, Driver.get_for(c.reserve, mut at, std.num.max(16, bytes)))?
+    at
+}
+
+pub fn Cuda.put(c: Cuda, to: u64, d: [u8]) needs { Driver } fails { llmlab.pack.Problem } { c.here()?; check("writing", Driver.write(c.write, to, d, d.len()))? }
+pub fn Cuda.put_f32(c: Cuda, to: u64, d: [f32]) needs { Driver } fails { llmlab.pack.Problem } { c.here()?; check("writing", Driver.write_f32(c.write, to, d, d.len() * 4))? }
+pub fn Cuda.put_u64(c: Cuda, to: u64, d: [u64]) needs { Driver } fails { llmlab.pack.Problem } { c.here()?; check("writing", Driver.write_u64(c.write, to, d, d.len() * 8))? }
+
+/// Reads wait until the programs started before are done.
+pub fn Cuda.get(c: Cuda, mut d: [u8], from: u64) needs { Driver } fails { llmlab.pack.Problem } {
+    let n = d.len()
+    c.here()?
+    check("reading", Driver.read(c.read, mut d, from, n))?
+}
+pub fn Cuda.get_f32(c: Cuda, mut d: [f32], from: u64) needs { Driver } fails { llmlab.pack.Problem } {
+    let n = d.len() * 4
+    c.here()?
+    check("reading", Driver.read_f32(c.read, mut d, from, n))?
+}
+pub fn Cuda.get_u32(c: Cuda, mut d: [u32], from: u64) needs { Driver } fails { llmlab.pack.Problem } {
+    let n = d.len() * 4
+    c.here()?
+    check("reading", Driver.read_u32(c.read, mut d, from, n))?
+}
+
+pub fn Cuda.wait(c: Cuda) needs { Driver } fails { llmlab.pack.Problem } { c.here()?; check("waiting", Driver.plain(c.wait))? }
+
+/// Starts a program with at least `threads` threads for each of `jobs` jobs, and doesn't wait for it.
+pub fn Cuda.start(c: Cuda, name: str, threads: u64, jobs: u64, args: [u64]) needs { Driver } fails { llmlab.pack.Problem } {
+    if threads == 0 || jobs == 0 { return }
+    if args.len() > ARGS || jobs > 65535 { fail llmlab.pack.Problem { message: "$name asks too much of the GPU" } }
+    for i in 0..c.programs.len() {
+        if llmlab.ptx.NAMES[i] != name { continue }
+        c.here()?
+        // The driver copies the arguments before it returns, so the next program can use the same memory.
+        let _ = Driver.copy(c.args, args, args.len() * 8)
+        let blocks = ((threads + BLOCK - 1) / BLOCK).to_u32()
+        check(name, Driver.launch(c.launch, c.programs[i], blocks, jobs.to_u32(), 1, BLOCK.to_u32(), 1, 1, 0, 0, c.args + ARGS * 8, 0))?
+        return
+    }
+    fail llmlab.pack.Problem { message: "there is no GPU program $name" }
+}
