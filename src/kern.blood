@@ -21,16 +21,33 @@ pub enum Fmt {
     Byte,
     /// 8-bit weights with a scale for each 16 columns, for `Q6_K`: 288 bytes.
     Half,
+    /// `Q5_K`: like `Knib` with the fifth bits of the weights apart: 180 bytes.
+    Five,
+    /// `Q3_K`: for each 16 columns a small factor of an `f16` scale for 256, then the third bits and the lower two: 114 bytes.
+    Three,
+    /// `Q2_K`: for each 16 columns a 4-bit factor and minimum, then 2 bits for each weight: 84 bytes.
+    Two,
+    /// `F16` weights: 512 bytes.
+    Short,
+    /// `BF16` weights: 512 bytes.
+    Brain,
+    /// `IQ4_XS`: for each 256 columns 8 scales, and for each 32 of them 8 small factors and nibbles that stand for 16 uneven steps: 138 bytes.
+    Curve,
+    /// `IQ4_NL`: the same steps with a scale for each 32 columns: 144 bytes.
+    Bent,
 }
 
-pub fn Fmt.code(f: Fmt) -> u64 { match f { .Full => 0, .Nib => 1, .Knib => 2, .Mx => 3, .Byte => 4, .Half => 5 } }
+/// Whether the weights are numbers of their own, so that vectors aren't rounded.
+pub fn Fmt.exact(f: Fmt) -> bool { match f { .Full | .Short | .Brain => true, _ => false } }
+
+pub fn Fmt.code(f: Fmt) -> u64 { match f { .Full => 0, .Nib => 1, .Knib => 2, .Mx => 3, .Byte => 4, .Half => 5, .Five => 6, .Three => 7, .Two => 8, .Short => 9, .Brain => 10, .Curve => 11, .Bent => 12 } }
 
 pub fn Fmt.from_code(c: u64) -> Option<Fmt> {
-    match c { 0 => .Some(.Full), 1 => .Some(.Nib), 2 => .Some(.Knib), 3 => .Some(.Mx), 4 => .Some(.Byte), 5 => .Some(.Half), _ => .None }
+    match c { 0 => .Some(.Full), 1 => .Some(.Nib), 2 => .Some(.Knib), 3 => .Some(.Mx), 4 => .Some(.Byte), 5 => .Some(.Half), 6 => .Some(.Five), 7 => .Some(.Three), 8 => .Some(.Two), 9 => .Some(.Short), 10 => .Some(.Brain), 11 => .Some(.Curve), 12 => .Some(.Bent), _ => .None }
 }
 
 /// Columns that share a scale, so a matrix has a multiple of this many.
-pub fn Fmt.block(f: Fmt) -> u64 { match f { .Full => 1, .Knib => 256, .Half => 32, _ => 32 } }
+pub fn Fmt.block(f: Fmt) -> u64 { match f { .Full | .Short | .Brain => 1, .Knib | .Five | .Three | .Two | .Curve => 256, _ => 32 } }
 
 /// Bytes of 8 rows with `cols` columns.
 pub fn Fmt.group_bytes(f: Fmt, cols: u64) -> u64 {
@@ -41,6 +58,12 @@ pub fn Fmt.group_bytes(f: Fmt, cols: u64) -> u64 {
         .Mx => cols / 32 * 136,
         .Byte => cols / 32 * 272,
         .Half => cols / 32 * 288,
+        .Five => cols / 256 * 1440,
+        .Three => cols / 256 * 912,
+        .Two => cols / 256 * 672,
+        .Short | .Brain => cols * 16,
+        .Curve => cols / 256 * 1104,
+        .Bent => cols / 32 * 144,
     }
 }
 
@@ -49,22 +72,23 @@ pub fn Fmt.bytes(f: Fmt, rows: u64, cols: u64) -> u64 { (rows + 7) / 8 * f.group
 /// Vectors that a kernel multiplies at once.
 pub const TILE: u64 = 4
 
-/// Vectors to multiply with, rounded to 8 bits for the quantized formats. Vectors come in tiles of
+/// Vectors to multiply with, rounded to 16 bits for the quantized formats. Vectors come in tiles of
 /// four with their values interleaved, and what is left over in tiles of one.
 pub struct Act {
     count: u64,
     cols: u64,
-    /// The values themselves, only for `Fmt.Full`.
+    /// The values themselves, only for formats that are `exact`.
     full: Vec<f32>,
     /// Two neighbouring values at a time, as a multiply-add takes them.
     q: Vec<i16>,
-    /// For each 32 values: the scale, the sum of the rounded values, and the sum of the values.
+    /// For each 32 values: the scale, the sum of the rounded values, the sum of the values, and that of the first 16.
     scale: Vec<f32>,
     isum: Vec<i32>,
     fsum: Vec<f32>,
+    half: Vec<f32>,
 }
 
-pub fn Act.new() -> Act { Act { count: 0, cols: 0, full: [], q: [], scale: [], isum: [], fsum: [] } }
+pub fn Act.new() -> Act { Act { count: 0, cols: 0, full: [], q: [], scale: [], isum: [], fsum: [], half: [] } }
 
 /// Sizes `v` without clearing what it already holds.
 pub fn size_f32(mut v: Vec<f32>, n: u64) {
@@ -85,7 +109,7 @@ pub fn Act.set(mut a: Act, x: [f32], cols: u64, pick: [u64], f: Fmt) {
     let count = if pick.len() > 0 { pick.len() } else { x.len() / cols }
     a.count = count
     a.cols = cols
-    if f == .Full {
+    if f.exact() {
         size_f32(mut a.full, count * cols)
         for i in 0..count {
             let r = if pick.len() > 0 { pick[i] } else { i }
@@ -99,6 +123,7 @@ pub fn Act.set(mut a: Act, x: [f32], cols: u64, pick: [u64], f: Fmt) {
     let blocks = cols / 32
     size_f32(mut a.scale, count * blocks)
     size_f32(mut a.fsum, count * blocks)
+    size_f32(mut a.half, count * blocks)
     if a.isum.len() < count * blocks { a.isum = Vec.filled(count * blocks, 0) }
     if a.q.len() < count * cols { a.q = Vec.filled(count * cols, 0) }
     for i in 0..count {
@@ -107,6 +132,10 @@ pub fn Act.set(mut a: Act, x: [f32], cols: u64, pick: [u64], f: Fmt) {
         a.round(x[r * cols..(r + 1) * cols], first, w, i - first)
     }
 }
+
+/// The largest rounded value. The kernels multiply with 16 bits anyway, so rounding to 8 would only cost accuracy. The largest sum,
+/// 32 weights of 128 times this, is far below what 32 bits can hold.
+const MOST: f32 = 32767.0
 
 @overflow(wrap)
 fn Act.round(mut a: Act, src: [f32], first: u64, w: u64, lane: u64) {
@@ -119,13 +148,15 @@ fn Act.round(mut a: Act, src: [f32], first: u64, w: u64, lane: u64) {
         let s = src[b * 32..b * 32 + 32]
         let big = zero
         let sum = zero
+        let first16: f32 = 0.0
         for k in 0..4u64 {
             let v = std.simd.f32x8.load_slice(s, k * 8)
             big = big.max(v.abs())
             sum = sum + v
+            if k == 1 { first16 = sum.reduce_add() }
         }
         let most = big.reduce_max()
-        let inv: f32 = if most > 0.0 { 127.0 / most } else { 0.0 }
+        let inv: f32 = if most > 0.0 { MOST / most } else { 0.0 }
         let by = std.simd.f32x8.splat(inv)
         let total = std.simd.i32x8.splat(0)
         for k in 0..4u64 {
@@ -135,9 +166,10 @@ fn Act.round(mut a: Act, src: [f32], first: u64, w: u64, lane: u64) {
             r.store_slice(mut ints, k * 8)
         }
         let at = first * blocks + b * w + lane
-        a.scale[at] = most / 127.0
+        a.scale[at] = most / MOST
         a.isum[at] = total.reduce_add()
         a.fsum[at] = sum.reduce_add()
+        a.half[at] = first16
         let out = a.q.slice_mut(base + b * 32 * w, base + (b + 1) * 32 * w)
         for p in 0..16u64 {
             out[(p * w + lane) * 2] = ints[p * 2].to_i16()
@@ -148,10 +180,13 @@ fn Act.round(mut a: Act, src: [f32], first: u64, w: u64, lane: u64) {
 
 /// How the kernels unpack weights. Its value is known where it is used, so nothing of it is left in the machine code.
 /// A trait would read better, but the compiler doesn't always inline its methods.
-@derive(Copy) enum Unpack { Nibbles, Table, Bytes8 }
+@derive(Copy) enum Unpack { Nibbles, Table, Bytes8, Fives, Threes, Twos, Steps }
 
 /// `MXFP4` weights doubled and plus 12, which makes all of them whole and none negative.
 const MX: [u8; 16] = [12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0]
+
+/// The 16 steps of the `IQ4` formats, plus 127.
+const STEPS: [u8; 16] = [0, 23, 44, 62, 78, 92, 105, 117, 128, 140, 152, 165, 180, 196, 216, 240]
 
 /// Two neighbouring weights of all 8 rows as 16 whole numbers.
 @inline(always) @overflow(wrap)
@@ -168,10 +203,31 @@ fn pair(u: Unpack, w: [u8], p: u64) -> simd<i16, 16> {
             let i = if p % 2 == 0 { v & m } else { (v >> 4) & m }
             std.simd.i16x16.widen_u8(std.simd.u8x16.from_array(MX).swizzle(i))
         }
+        .Steps => {
+            let v = std.simd.u8x16.load(w, p / 2 * 16)
+            let m = std.simd.u8x16.splat(15)
+            let i = if p % 2 == 0 { v & m } else { (v >> 4) & m }
+            std.simd.i16x16.widen_u8(std.simd.u8x16.from_array(STEPS).swizzle(i))
+        }
         .Bytes8 => {
             let v = std.simd.i16x16.load(w, p / 2 * 32)
             if p % 2 == 0 { (v << 8) >> 8 } else { v >> 8 }
         }
+        .Fives => {
+            // Bit `p` of each lane after the nibbles is the fifth of this pair.
+            let v = std.simd.i16x16.load(w, p / 4 * 32)
+            let m = std.simd.i16x16.splat(15)
+            let h = std.simd.i16x16.load(w, 128)
+            let low = match p % 4 { 0 => v & m, 1 => (v >> 4) & m, 2 => (v >> 8) & m, _ => (v >> 12) & m }
+            low | ((if p < 4 { h << (4 - p).to_i16() } else { h >> (p - 4).to_i16() }) & std.simd.i16x16.splat(16))
+        }
+        .Threes => {
+            let v = std.simd.i16x16.load(w, 32 + p / 8 * 32)
+            let h = std.simd.i16x16.load(w, 0)
+            let low = (v >> (p % 8 * 2).to_i16()) & std.simd.i16x16.splat(3)
+            (low | ((if p < 2 { h << (2 - p).to_i16() } else { h >> (p - 2).to_i16() }) & std.simd.i16x16.splat(4))) - std.simd.i16x16.splat(4)
+        }
+        .Twos => (std.simd.i16x16.load(w, p / 8 * 32) >> (p % 8 * 2).to_i16()) & std.simd.i16x16.splat(3),
     }
 }
 
@@ -280,25 +336,26 @@ fn bytes_f32(w: [u8], at: u64) -> simd<f32, 8> {
     std.simd.f32x8.from_array([b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32(), b[4].to_f32(), b[5].to_f32(), b[6].to_f32(), b[7].to_f32()])
 }
 
-/// `Q4_K`: for 256 columns 8 scales and 8 minimums, then for each 32 of them 8 + 8 small factors and the nibbles.
+/// `Q4_K` and `Q5_K`: for 256 columns 8 scales and 8 minimums, then for each 32 of them `part` bytes: 8 + 8 small factors and the
+/// weights.
 @inline(always) @overflow(wrap)
-fn knib1(w: [u8], a: Act, first: u64, mut y: [f32]) {
+fn knib1(u: Unpack, part: u64, w: [u8], a: Act, first: u64, mut y: [f32]) {
     let blocks = a.cols / 32
     let x = a.q[first * a.cols..(first + 1) * a.cols]
     let scale = a.scale[first * blocks..(first + 1) * blocks]
     let fsum = a.fsum[first * blocks..(first + 1) * blocks]
     let tot = std.simd.f32x8.splat(0.0)
     for s in 0..blocks / 8 {
-        let ws = w[s * 1184..s * 1184 + 1184]
+        let ws = w[s * (32 + part * 8)..(s + 1) * (32 + part * 8)]
         let d = scales_f16(ws, 0)
         let low = scales_f16(ws, 16)
         let neg = std.simd.f32x8.splat(0.0)
         for b in 0..8u64 {
-            let wb = ws[32 + b * 144..176 + b * 144]
+            let wb = ws[32 + b * part..32 + (b + 1) * part]
             let at = s * 8 + b
             let xb = x[at * 32..at * 32 + 32]
-            let i = eight1(.Nibbles, wb[16..144], xb, 0, std.simd.i32x8.splat(0))
-            i = eight1(.Nibbles, wb[16..144], xb, 8, i)
+            let i = eight1(u, wb[16..part], xb, 0, std.simd.i32x8.splat(0))
+            i = eight1(u, wb[16..part], xb, 8, i)
             tot = std.simd.f32x8.fma(d * bytes_f32(wb, 0) * std.simd.f32x8.splat(scale[at]), i.to_f32(), tot)
             neg = std.simd.f32x8.fma(bytes_f32(wb, 8), std.simd.f32x8.splat(fsum[at]), neg)
         }
@@ -308,24 +365,24 @@ fn knib1(w: [u8], a: Act, first: u64, mut y: [f32]) {
 }
 
 @inline(always) @overflow(wrap)
-fn knib4(w: [u8], a: Act, first: u64, mut y: [f32]) {
+fn knib4(u: Unpack, part: u64, w: [u8], a: Act, first: u64, mut y: [f32]) {
     let blocks = a.cols / 32
     let x = a.q[first * a.cols..(first + 4) * a.cols]
     let scale = a.scale[first * blocks..(first + 4) * blocks]
     let fsum = a.fsum[first * blocks..(first + 4) * blocks]
     let tot: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
     for s in 0..blocks / 8 {
-        let ws = w[s * 1184..s * 1184 + 1184]
+        let ws = w[s * (32 + part * 8)..(s + 1) * (32 + part * 8)]
         let d = scales_f16(ws, 0)
         let low = scales_f16(ws, 16)
         let neg: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
         for b in 0..8u64 {
-            let wb = ws[32 + b * 144..176 + b * 144]
+            let wb = ws[32 + b * part..32 + (b + 1) * part]
             let at = s * 8 + b
             let xb = x[at * 128..at * 128 + 128]
             let i: [simd<i32, 8>; 4] = [std.simd.i32x8.splat(0); 4]
-            eight4(.Nibbles, wb[16..144], xb, 0, mut i)
-            eight4(.Nibbles, wb[16..144], xb, 8, mut i)
+            eight4(u, wb[16..part], xb, 0, mut i)
+            eight4(u, wb[16..part], xb, 8, mut i)
             let dl = d * bytes_f32(wb, 0)
             let ml = bytes_f32(wb, 8)
             let sx = scale[at * 4..at * 4 + 4]
@@ -336,6 +393,89 @@ fn knib4(w: [u8], a: Act, first: u64, mut y: [f32]) {
             }
         }
         for k in 0..4u64 { tot[k] = tot[k] - low * neg[k] }
+    }
+    for k in 0..4u64 { tot[k].store_slice(mut y, k * 8) }
+}
+
+/// Each of 8 bytes as a number: whole and signed, its lower half, or its upper half.
+@derive(Copy) enum Take { Signed, Lower, Upper }
+
+@inline(always) @overflow(wrap)
+fn taken(t: Take, w: [u8], at: u64) -> simd<f32, 8> {
+    let b = w[at..at + 8]
+    let o: [f32; 8] = [0.0; 8]
+    for i in 0..8u64 { o[i] = match t { .Signed => b[i].to_i8().to_f32(), .Lower => (b[i] & 15).to_f32(), .Upper => (b[i] >> 4).to_f32() } }
+    std.simd.f32x8.from_array(o)
+}
+
+/// `Q3_K` and `Q2_K`: for 256 columns a head of 8 scales, and 8 minimums if `mins`. Then for each 32 of them `part` bytes: 8 small
+/// factors for the first 16 columns, 8 for the others, and the weights.
+@inline(always) @overflow(wrap)
+fn split1(u: Unpack, mins: bool, part: u64, w: [u8], a: Act, first: u64, mut y: [f32]) {
+    let blocks = a.cols / 32
+    let x = a.q[first * a.cols..(first + 1) * a.cols]
+    let scale = a.scale[first * blocks..(first + 1) * blocks]
+    let fsum = a.fsum[first * blocks..(first + 1) * blocks]
+    let half = a.half[first * blocks..(first + 1) * blocks]
+    let head: u64 = if mins { 32 } else { 16 }
+    let t: Take = if mins { .Lower } else { .Signed }
+    let none = std.simd.i32x8.splat(0)
+    let tot = std.simd.f32x8.splat(0.0)
+    for s in 0..blocks / 8 {
+        let ws = w[s * (head + part * 8)..(s + 1) * (head + part * 8)]
+        let d = scales_f16(ws, 0)
+        let neg = std.simd.f32x8.splat(0.0)
+        for b in 0..8u64 {
+            let wb = ws[head + b * part..head + (b + 1) * part]
+            let at = s * 8 + b
+            let xb = x[at * 32..at * 32 + 32]
+            let sx = d * std.simd.f32x8.splat(scale[at])
+            tot = std.simd.f32x8.fma(taken(t, wb, 0) * sx, eight1(u, wb[16..part], xb, 0, none).to_f32(), tot)
+            tot = std.simd.f32x8.fma(taken(t, wb, 8) * sx, eight1(u, wb[16..part], xb, 8, none).to_f32(), tot)
+            if mins {
+                neg = std.simd.f32x8.fma(taken(.Upper, wb, 0), std.simd.f32x8.splat(half[at]), neg)
+                neg = std.simd.f32x8.fma(taken(.Upper, wb, 8), std.simd.f32x8.splat(fsum[at] - half[at]), neg)
+            }
+        }
+        if mins { tot = tot - scales_f16(ws, 16) * neg }
+    }
+    tot.store_slice(mut y, 0)
+}
+
+@inline(always) @overflow(wrap)
+fn split4(u: Unpack, mins: bool, part: u64, w: [u8], a: Act, first: u64, mut y: [f32]) {
+    let blocks = a.cols / 32
+    let x = a.q[first * a.cols..(first + 4) * a.cols]
+    let scale = a.scale[first * blocks..(first + 4) * blocks]
+    let fsum = a.fsum[first * blocks..(first + 4) * blocks]
+    let half = a.half[first * blocks..(first + 4) * blocks]
+    let head: u64 = if mins { 32 } else { 16 }
+    let t: Take = if mins { .Lower } else { .Signed }
+    let tot: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+    for s in 0..blocks / 8 {
+        let ws = w[s * (head + part * 8)..(s + 1) * (head + part * 8)]
+        let d = scales_f16(ws, 0)
+        let neg: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+        for b in 0..8u64 {
+            let wb = ws[head + b * part..head + (b + 1) * part]
+            let at = s * 8 + b
+            let xb = x[at * 128..at * 128 + 128]
+            for h in 0..2u64 {
+                let i: [simd<i32, 8>; 4] = [std.simd.i32x8.splat(0); 4]
+                eight4(u, wb[16..part], xb, h * 8, mut i)
+                let f = taken(t, wb, h * 8)
+                // In the same order as in `split1`, so that a token gets the same bits alone and in a batch.
+                for k in 0..4u64 { tot[k] = std.simd.f32x8.fma(f * (d * std.simd.f32x8.splat(scale[at * 4 + k])), i[k].to_f32(), tot[k]) }
+                if mins {
+                    let m = taken(.Upper, wb, h * 8)
+                    for k in 0..4u64 {
+                        let sum = if h == 0 { half[at * 4 + k] } else { fsum[at * 4 + k] - half[at * 4 + k] }
+                        neg[k] = std.simd.f32x8.fma(m, std.simd.f32x8.splat(sum), neg[k])
+                    }
+                }
+            }
+        }
+        if mins { for k in 0..4u64 { tot[k] = tot[k] - scales_f16(ws, 16) * neg[k] } }
     }
     for k in 0..4u64 { tot[k].store_slice(mut y, k * 8) }
 }
@@ -378,45 +518,100 @@ fn half4(w: [u8], a: Act, first: u64, mut y: [f32]) {
     for k in 0..4u64 { tot[k].store_slice(mut y, k * 8) }
 }
 
+/// `IQ4_XS`.
+@inline(always) @overflow(wrap)
+fn curve1(w: [u8], a: Act, first: u64, mut y: [f32]) {
+    let blocks = a.cols / 32
+    let x = a.q[first * a.cols..(first + 1) * a.cols]
+    let tot = std.simd.f32x8.splat(0.0)
+    for b in 0..blocks {
+        let ws = w[b / 8 * 1104..(b / 8 + 1) * 1104]
+        let wb = ws[16 + b % 8 * 136..152 + b % 8 * 136]
+        let xb = x[b * 32..b * 32 + 32]
+        let i = eight1(.Steps, wb[8..136], xb, 0, std.simd.i32x8.splat(-127 * a.isum[first * blocks + b]))
+        i = eight1(.Steps, wb[8..136], xb, 8, i)
+        tot = std.simd.f32x8.fma(scales_f16(ws, 0) * taken(.Signed, wb, 0) * std.simd.f32x8.splat(a.scale[first * blocks + b]), i.to_f32(), tot)
+    }
+    tot.store_slice(mut y, 0)
+}
+
+@inline(always) @overflow(wrap)
+fn curve4(w: [u8], a: Act, first: u64, mut y: [f32]) {
+    let blocks = a.cols / 32
+    let x = a.q[first * a.cols..(first + 4) * a.cols]
+    let scale = a.scale[first * blocks..(first + 4) * blocks]
+    let isum = a.isum[first * blocks..(first + 4) * blocks]
+    let tot: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+    for b in 0..blocks {
+        let ws = w[b / 8 * 1104..(b / 8 + 1) * 1104]
+        let wb = ws[16 + b % 8 * 136..152 + b % 8 * 136]
+        let xb = x[b * 128..b * 128 + 128]
+        let si = isum[b * 4..b * 4 + 4]
+        let i: [simd<i32, 8>; 4] = [std.simd.i32x8.splat(-127 * si[0]), std.simd.i32x8.splat(-127 * si[1]), std.simd.i32x8.splat(-127 * si[2]), std.simd.i32x8.splat(-127 * si[3])]
+        eight4(.Steps, wb[8..136], xb, 0, mut i)
+        eight4(.Steps, wb[8..136], xb, 8, mut i)
+        let s = scales_f16(ws, 0) * taken(.Signed, wb, 0)
+        for k in 0..4u64 { tot[k] = std.simd.f32x8.fma(s * std.simd.f32x8.splat(scale[b * 4 + k]), i[k].to_f32(), tot[k]) }
+    }
+    for k in 0..4u64 { tot[k].store_slice(mut y, k * 8) }
+}
+
+/// The weights of 8 rows in column `c`.
+@inline(always)
+fn column(f: Fmt, w: [u8], c: u64) -> simd<f32, 8> {
+    match f {
+        .Short => std.simd.f16x8.load(w, c * 16).to_f32(),
+        .Brain => {
+            let b = w[c * 16..c * 16 + 16]
+            let o: [f32; 8] = [0.0; 8]
+            for i in 0..8u64 { o[i] = std.f32.from_bits((b[i * 2].to_u32() << 16) | (b[i * 2 + 1].to_u32() << 24)) }
+            std.simd.f32x8.from_array(o)
+        }
+        _ => std.simd.f32x8.load(w, c * 32),
+    }
+}
+
 /// `f32` weights. Four running totals, because an addition takes as long as four of them.
 @inline(always)
-fn full1(w: [u8], a: Act, first: u64, mut y: [f32]) {
+fn full1(f: Fmt, w: [u8], a: Act, first: u64, mut y: [f32]) {
     let x = a.full[first * a.cols..(first + 1) * a.cols]
     let t: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
     let fours = a.cols / 4
+    let size: u64 = if f == .Full { 32 } else { 16 }
     for q in 0..fours {
-        let wq = w[q * 128..q * 128 + 128]
+        let wq = w[q * 4 * size..(q + 1) * 4 * size]
         let xq = x[q * 4..q * 4 + 4]
-        t[0] = std.simd.f32x8.fma(std.simd.f32x8.load(wq, 0), std.simd.f32x8.splat(xq[0]), t[0])
-        t[1] = std.simd.f32x8.fma(std.simd.f32x8.load(wq, 32), std.simd.f32x8.splat(xq[1]), t[1])
-        t[2] = std.simd.f32x8.fma(std.simd.f32x8.load(wq, 64), std.simd.f32x8.splat(xq[2]), t[2])
-        t[3] = std.simd.f32x8.fma(std.simd.f32x8.load(wq, 96), std.simd.f32x8.splat(xq[3]), t[3])
+        t[0] = std.simd.f32x8.fma(column(f, wq, 0), std.simd.f32x8.splat(xq[0]), t[0])
+        t[1] = std.simd.f32x8.fma(column(f, wq, 1), std.simd.f32x8.splat(xq[1]), t[1])
+        t[2] = std.simd.f32x8.fma(column(f, wq, 2), std.simd.f32x8.splat(xq[2]), t[2])
+        t[3] = std.simd.f32x8.fma(column(f, wq, 3), std.simd.f32x8.splat(xq[3]), t[3])
     }
-    for c in fours * 4..a.cols { t[0] = std.simd.f32x8.fma(std.simd.f32x8.load(w, c * 32), std.simd.f32x8.splat(x[c]), t[0]) }
+    for c in fours * 4..a.cols { t[0] = std.simd.f32x8.fma(column(f, w, c), std.simd.f32x8.splat(x[c]), t[0]) }
     ((t[0] + t[1]) + (t[2] + t[3])).store_slice(mut y, 0)
 }
 
 /// Four vectors, two at a time. The sums are the same as in `full1`, in the same order, so a token gets the same numbers alone
 /// and in a batch.
 @inline(always)
-fn full4(w: [u8], a: Act, first: u64, mut y: [f32]) {
+fn full4(f: Fmt, w: [u8], a: Act, first: u64, mut y: [f32]) {
     let x = a.full[first * a.cols..(first + 4) * a.cols]
     let fours = a.cols / 4
+    let size: u64 = if f == .Full { 32 } else { 16 }
     for half in 0..2u64 {
         let l = half * 2
         let t: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
         let u: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
         for q in 0..fours {
-            let wq = w[q * 128..q * 128 + 128]
+            let wq = w[q * 4 * size..(q + 1) * 4 * size]
             let xq = x[q * 16..q * 16 + 16]
             for j in 0..4u64 {
-                let v = std.simd.f32x8.load(wq, j * 32)
+                let v = column(f, wq, j)
                 t[j] = std.simd.f32x8.fma(v, std.simd.f32x8.splat(xq[j * 4 + l]), t[j])
                 u[j] = std.simd.f32x8.fma(v, std.simd.f32x8.splat(xq[j * 4 + l + 1]), u[j])
             }
         }
         for c in fours * 4..a.cols {
-            let v = std.simd.f32x8.load(w, c * 32)
+            let v = column(f, w, c)
             t[0] = std.simd.f32x8.fma(v, std.simd.f32x8.splat(x[c * 4 + l]), t[0])
             u[0] = std.simd.f32x8.fma(v, std.simd.f32x8.splat(x[c * 4 + l + 1]), u[0])
         }
@@ -431,23 +626,37 @@ pub fn group(f: Fmt, w: [u8], a: Act, mut y: [f32]) {
     let i: u64 = 0
     while i + TILE <= a.count {
         match f {
-            .Full => full4(w, a, i, mut y[i * 8..i * 8 + 32]),
+            .Full => full4(.Full, w, a, i, mut y[i * 8..i * 8 + 32]),
+            .Short => full4(.Short, w, a, i, mut y[i * 8..i * 8 + 32]),
+            .Brain => full4(.Brain, w, a, i, mut y[i * 8..i * 8 + 32]),
+            .Curve => curve4(w, a, i, mut y[i * 8..i * 8 + 32]),
+            .Bent => plain4(.Steps, 127, f, 16, 128, w, a, i, mut y[i * 8..i * 8 + 32]),
             .Nib => plain4(.Nibbles, 8, f, 16, 128, w, a, i, mut y[i * 8..i * 8 + 32]),
-            .Knib => knib4(w, a, i, mut y[i * 8..i * 8 + 32]),
+            .Knib => knib4(.Nibbles, 144, w, a, i, mut y[i * 8..i * 8 + 32]),
             .Mx => plain4(.Table, 12, f, 8, 128, w, a, i, mut y[i * 8..i * 8 + 32]),
             .Byte => plain4(.Bytes8, 0, f, 16, 256, w, a, i, mut y[i * 8..i * 8 + 32]),
             .Half => half4(w, a, i, mut y[i * 8..i * 8 + 32]),
+            .Five => knib4(.Fives, 176, w, a, i, mut y[i * 8..i * 8 + 32]),
+            .Three => split4(.Threes, false, 112, w, a, i, mut y[i * 8..i * 8 + 32]),
+            .Two => split4(.Twos, true, 80, w, a, i, mut y[i * 8..i * 8 + 32]),
         }
         i += TILE
     }
     while i < a.count {
         match f {
-            .Full => full1(w, a, i, mut y[i * 8..i * 8 + 8]),
+            .Full => full1(.Full, w, a, i, mut y[i * 8..i * 8 + 8]),
+            .Short => full1(.Short, w, a, i, mut y[i * 8..i * 8 + 8]),
+            .Brain => full1(.Brain, w, a, i, mut y[i * 8..i * 8 + 8]),
+            .Curve => curve1(w, a, i, mut y[i * 8..i * 8 + 8]),
+            .Bent => plain1(.Steps, 127, f, 16, 128, w, a, i, mut y[i * 8..i * 8 + 8]),
             .Nib => plain1(.Nibbles, 8, f, 16, 128, w, a, i, mut y[i * 8..i * 8 + 8]),
-            .Knib => knib1(w, a, i, mut y[i * 8..i * 8 + 8]),
+            .Knib => knib1(.Nibbles, 144, w, a, i, mut y[i * 8..i * 8 + 8]),
             .Mx => plain1(.Table, 12, f, 8, 128, w, a, i, mut y[i * 8..i * 8 + 8]),
             .Byte => plain1(.Bytes8, 0, f, 16, 256, w, a, i, mut y[i * 8..i * 8 + 8]),
             .Half => half1(w, a, i, mut y[i * 8..i * 8 + 8]),
+            .Five => knib1(.Fives, 176, w, a, i, mut y[i * 8..i * 8 + 8]),
+            .Three => split1(.Threes, false, 112, w, a, i, mut y[i * 8..i * 8 + 8]),
+            .Two => split1(.Twos, true, 80, w, a, i, mut y[i * 8..i * 8 + 8]),
         }
         i += 1
     }

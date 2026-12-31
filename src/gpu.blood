@@ -161,7 +161,7 @@ fn Gpu.fill(mut g: Gpu, m: llmlab.model.Model, fit: u64) needs { std.sys.Fs, std
 }
 
 fn program(f: llmlab.kern.Fmt) -> str {
-    match f { .Full => "mul_full", .Nib => "mul_nib", .Knib => "mul_knib", .Mx => "mul_mx", .Byte => "mul_byte", .Half => "mul_half" }
+    match f { .Full => "mul_full", .Nib => "mul_nib", .Knib => "mul_knib", .Mx => "mul_mx", .Byte => "mul_byte", .Half => "mul_half", .Five => "mul_five", .Three => "mul_three", .Two => "mul_two", .Short => "mul_short", .Brain => "mul_brain", .Curve => "mul_curve", .Bent => "mul_bent" }
 }
 
 /// Matrix `w` at `at` times `n` vectors at `x`. Results are `stride` numbers apart.

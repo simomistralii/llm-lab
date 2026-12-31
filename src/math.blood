@@ -57,6 +57,60 @@ pub fn norm(x: [f32], w: [f32], eps: f32, mut y: [f32]) {
     for i in 0..x.len() { y[i] = x[i] * by * w[i] }
 }
 
+/// `y += by * x * sigmoid(gate)`.
+pub fn add_gated(mut y: [f32], x: [f32], gate: [f32], by: f32) {
+    let one = std.simd.f32x8.splat(1.0)
+    let k = std.simd.f32x8.splat(by)
+    let n = y.len() / 8
+    for i in 0..n {
+        let g = one / (one + exp8(-std.simd.f32x8.load_slice(gate, i * 8)))
+        std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, i * 8) * k, g, std.simd.f32x8.load_slice(y, i * 8)).store_slice(mut y, i * 8)
+    }
+    for i in n * 8..y.len() { y[i] = y[i] + x[i] * by / (1.0 + std.f32.exp(-gate[i])) }
+}
+
+/// `y *= sigmoid(gate)`.
+pub fn gate(mut y: [f32], by: [f32]) {
+    let one = std.simd.f32x8.splat(1.0)
+    let n = y.len() / 8
+    for i in 0..n { (std.simd.f32x8.load_slice(y, i * 8) / (one + exp8(-std.simd.f32x8.load_slice(by, i * 8)))).store_slice(mut y, i * 8) }
+    for i in n * 8..y.len() { y[i] = y[i] / (1.0 + std.f32.exp(-by[i])) }
+}
+
+/// `y *= sigmoid(y)`.
+pub fn silu(mut y: [f32]) {
+    let one = std.simd.f32x8.splat(1.0)
+    let n = y.len() / 8
+    for i in 0..n {
+        let x = std.simd.f32x8.load_slice(y, i * 8)
+        (x / (one + exp8(-x))).store_slice(mut y, i * 8)
+    }
+    for i in n * 8..y.len() { y[i] = y[i] / (1.0 + std.f32.exp(-y[i])) }
+}
+
+/// `y += a * b`, number by number.
+pub fn add_product(mut y: [f32], a: [f32], b: [f32]) {
+    let n = y.len() / 8
+    for i in 0..n { std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i * 8), std.simd.f32x8.load_slice(b, i * 8), std.simd.f32x8.load_slice(y, i * 8)).store_slice(mut y, i * 8) }
+    for i in n * 8..y.len() { y[i] = y[i] + a[i] * b[i] }
+}
+
+/// A row of a delta net: it shrinks by `forget`, moves towards giving `v` for `k`, and returns what it gives for `q`. All are multiples of 8 long.
+pub fn learn(mut row: [f32], k: [f32], q: [f32], v: f32, by: f32, forget: f32) -> f32 {
+    let n = row.len() / 8
+    let f = std.simd.f32x8.splat(forget)
+    let t = std.simd.f32x8.splat(0.0)
+    for i in 0..n { t = std.simd.f32x8.fma(std.simd.f32x8.load_slice(row, i * 8), std.simd.f32x8.load_slice(k, i * 8), t) }
+    let d = std.simd.f32x8.splat((v - t.reduce_add() * forget) * by)
+    let o = std.simd.f32x8.splat(0.0)
+    for i in 0..n {
+        let x = std.simd.f32x8.fma(std.simd.f32x8.load_slice(k, i * 8), d, std.simd.f32x8.load_slice(row, i * 8) * f)
+        x.store_slice(mut row, i * 8)
+        o = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(q, i * 8), o)
+    }
+    o.reduce_add()
+}
+
 /// `silu(gate) * up`, into `gate`.
 pub fn swiglu(mut gate: [f32], up: [f32]) {
     let one = std.simd.f32x8.splat(1.0)

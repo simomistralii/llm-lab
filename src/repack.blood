@@ -5,9 +5,15 @@ namespace llmlab.repack
 pub const F32: u32 = 0
 pub const F16: u32 = 1
 pub const Q4_0: u32 = 2
+pub const Q5_0: u32 = 6
 pub const Q8_0: u32 = 8
+pub const Q2_K: u32 = 10
+pub const Q3_K: u32 = 11
 pub const Q4_K: u32 = 12
+pub const Q5_K: u32 = 13
 pub const Q6_K: u32 = 14
+pub const IQ4_NL: u32 = 20
+pub const IQ4_XS: u32 = 23
 pub const BF16: u32 = 30
 pub const MXFP4: u32 = 39
 
@@ -15,19 +21,19 @@ pub const MXFP4: u32 = 39
 
 /// What GGUF files call their weight formats, by number.
 const NAMES: [str; 40] = ["F32", "F16", "Q4_0", "Q4_1", "", "", "Q5_0", "Q5_1", "Q8_0", "Q8_1", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "IQ2_XXS", "IQ2_XS",
-    "IQ3_XXS", "IQ1_S", "IQ4_NL", "IQ3_S", "IQ2_S", "IQ2_M", "I8", "I16", "I32", "I64", "F64", "IQ1_M", "BF16", "", "", "", "TQ1_0", "TQ2_0", "", "", "", "MXFP4"]
+    "IQ3_XXS", "IQ1_S", "IQ4_NL", "IQ3_S", "IQ2_S", "IQ4_XS", "I8", "I16", "I32", "I64", "F64", "IQ1_M", "BF16", "", "", "", "TQ1_0", "TQ2_0", "", "", "", "MXFP4"]
 
 pub fn Unsupported.message(u: Unsupported) -> str {
     let i = u.kind.to_u64()
     let name = if i < NAMES.len() && NAMES[i] != "" { NAMES[i].clone() } else { "number ${u.kind}" }
-    "the weight format $name isn't supported yet: use a file with F32, F16, BF16, Q8_0, Q6_K, Q4_K, Q4_0 or MXFP4"
+    "the weight format $name isn't supported yet: use a file with F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, IQ4_XS, Q4_0 or MXFP4"
 }
 
 /// Values per block and bytes per block.
 pub fn layout(kind: u32) -> (u64, u64) fails { Unsupported } {
     match kind {
-        F32 => (1, 4), F16 | BF16 => (1, 2), Q4_0 => (32, 18), Q8_0 => (32, 34),
-        Q4_K => (256, 144), Q6_K => (256, 210), MXFP4 => (32, 17),
+        F32 => (1, 4), F16 | BF16 => (1, 2), Q4_0 | IQ4_NL => (32, 18), Q5_0 => (32, 22), IQ4_XS => (256, 136), Q8_0 => (32, 34),
+        Q2_K => (256, 84), Q3_K => (256, 110), Q4_K => (256, 144), Q5_K => (256, 176), Q6_K => (256, 210), MXFP4 => (32, 17),
         _ => fail Unsupported { kind },
     }
 }
@@ -41,7 +47,7 @@ pub fn row_bytes(kind: u32, cols: u64) -> u64 fails { Unsupported } {
 /// The packed format that holds the weights of `kind`.
 pub fn target(kind: u32) -> llmlab.kern.Fmt fails { Unsupported } {
     match kind {
-        F32 | F16 | BF16 => .Full, Q4_0 => .Nib, Q8_0 => .Byte, Q4_K => .Knib, Q6_K => .Half, MXFP4 => .Mx,
+        F32 => .Full, F16 => .Short, BF16 => .Brain, IQ4_NL => .Bent, IQ4_XS => .Curve, Q4_0 => .Nib, Q8_0 => .Byte, Q2_K => .Two, Q3_K => .Three, Q4_K => .Knib, Q5_K => .Five, Q6_K => .Half, MXFP4 => .Mx,
         _ => fail Unsupported { kind },
     }
 }
@@ -64,6 +70,24 @@ fn small(b: [u8], j: u64) -> (u8, u8) {
     }
 }
 
+/// The scale of part `j` of 16 of a `Q3_K` block, from -32 to 31, from its 12 bytes of 6-bit numbers.
+fn third(b: [u8], j: u64) -> i8 {
+    let low = if j < 8 { b[j] & 15 } else { b[j - 8] >> 4 }
+    (low | (((b[8 + j % 4] >> (j / 4 * 2).to_u8()) & 3) << 4)).to_i8() - 32
+}
+
+/// Weight `i` of a `Q2_K` block or the lower bits of one of `Q3_K`, from the 64 bytes of them.
+fn two_of(qs: [u8], i: u64) -> u8 { (qs[i / 128 * 32 + i % 32] >> (i % 128 / 32 * 2).to_u8()) & 3 }
+
+/// Weight `i` of a `Q3_K` block, from 0 to 7. 4 stands for 0.
+fn three_of(s: [u8], i: u64) -> u8 { two_of(s[32..96], i) | (((s[i % 32] >> (i / 32).to_u8()) & 1) << 2) }
+
+/// Weight `i` of a `Q5_K` block.
+fn five_of(s: [u8], i: u64) -> u8 {
+    let q = s[48 + i / 64 * 32 + i % 32]
+    (if i / 32 % 2 == 0 { q & 15 } else { q >> 4 }) | (((s[16 + i % 32] >> (i / 32).to_u8()) & 1) << 4)
+}
+
 /// The 256 numbers of a `Q6_K` block, from -32 to 31.
 fn sixes(b: [u8], mut out: [i8; 256]) {
     for half in 0..2u64 {
@@ -78,6 +102,14 @@ fn sixes(b: [u8], mut out: [i8; 256]) {
             out[at + 96] = ((ql[l + 32] >> 4) | ((h >> 6) << 4)).to_i8() - 32
         }
     }
+}
+
+const STEPS: [f32; 16] = [-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0]
+
+/// The factor of part `j` of 8 of an `IQ4_XS` block, from -32 to 31.
+fn factor(s: [u8], j: u64) -> i8 {
+    let low = (s[4 + j / 2] >> (j % 2 * 4).to_u8()) & 15
+    (low | (((s[2 + j / 4] >> (j % 4 * 2).to_u8()) & 3) << 4)).to_i8() - 32
 }
 
 const MX: [f32; 16] = [0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0]
@@ -96,6 +128,38 @@ pub fn to_f32(kind: u32, src: [u8], mut out: [f32]) fails { Unsupported } {
                 for i in 0..16u64 {
                     out[b * 32 + i] = d * ((s[2 + i] & 15).to_f32() - 8.0)
                     out[b * 32 + 16 + i] = d * ((s[2 + i] >> 4).to_f32() - 8.0)
+                }
+            }
+        }
+        IQ4_NL => {
+            for b in 0..n / 32 {
+                let s = src[b * 18..b * 18 + 18]
+                let d = half_at(s, 0)
+                for i in 0..16u64 {
+                    out[b * 32 + i] = d * STEPS[(s[2 + i] & 15).to_u64()]
+                    out[b * 32 + 16 + i] = d * STEPS[(s[2 + i] >> 4).to_u64()]
+                }
+            }
+        }
+        IQ4_XS => {
+            for b in 0..n / 256 {
+                let s = src[b * 136..b * 136 + 136]
+                for j in 0..8u64 {
+                    let d = half_at(s, 0) * factor(s, j).to_f32()
+                    for i in 0..16u64 {
+                        out[b * 256 + j * 32 + i] = d * STEPS[(s[8 + j * 16 + i] & 15).to_u64()]
+                        out[b * 256 + j * 32 + 16 + i] = d * STEPS[(s[8 + j * 16 + i] >> 4).to_u64()]
+                    }
+                }
+            }
+        }
+        Q5_0 => {
+            for b in 0..n / 32 {
+                let s = src[b * 22..b * 22 + 22]
+                let d = half_at(s, 0)
+                for i in 0..32u64 {
+                    let low = if i < 16 { s[6 + i] & 15 } else { s[6 + i - 16] >> 4 }
+                    out[b * 32 + i] = d * ((low | (((s[2 + i / 8] >> (i % 8).to_u8()) & 1) << 4)).to_f32() - 16.0)
                 }
             }
         }
@@ -133,6 +197,30 @@ pub fn to_f32(kind: u32, src: [u8], mut out: [f32]) fails { Unsupported } {
                 }
             }
         }
+        Q5_K => {
+            for b in 0..n / 256 {
+                let s = src[b * 176..b * 176 + 176]
+                for i in 0..256u64 {
+                    let (ls, lm) = small(s[4..16], i / 32)
+                    out[b * 256 + i] = half_at(s, 0) * ls.to_f32() * five_of(s, i).to_f32() - half_at(s, 2) * lm.to_f32()
+                }
+            }
+        }
+        Q3_K => {
+            for b in 0..n / 256 {
+                let s = src[b * 110..b * 110 + 110]
+                for i in 0..256u64 { out[b * 256 + i] = half_at(s, 108) * third(s[96..108], i / 16).to_f32() * (three_of(s, i).to_f32() - 4.0) }
+            }
+        }
+        Q2_K => {
+            for b in 0..n / 256 {
+                let s = src[b * 84..b * 84 + 84]
+                for i in 0..256u64 {
+                    let f = s[i / 16]
+                    out[b * 256 + i] = half_at(s, 80) * (f & 15).to_f32() * two_of(s[16..80], i).to_f32() - half_at(s, 82) * (f >> 4).to_f32()
+                }
+            }
+        }
         Q6_K => {
             let q: [i8; 256] = [0; 256]
             for b in 0..n / 256 {
@@ -153,6 +241,15 @@ fn nib_at(r: u64, i: u64) -> (u64, bool) {
     (p / 4 * 32 + r * 4 + i % 2 * 2 + p % 4 / 2, p % 2 == 1)
 }
 
+/// Which of the 16-bit numbers of 32 columns has bits of weight `i` of row `r`, counted in bytes, for formats that spread the bits of
+/// a weight. Pair `i / 2` starts at bit `i / 2 * bits`, of the 16 of each number.
+@inline(always)
+fn set_bits(mut g: [u8], at: u64, r: u64, i: u64, bits: u64, v: u8) {
+    let bit = i / 2 * bits
+    let byte = at + bit / 16 * 32 + r * 4 + i % 2 * 2 + bit % 16 / 8
+    g[byte] = g[byte] | (v << (bit % 8).to_u8())
+}
+
 @inline(always)
 fn mx_at(r: u64, i: u64) -> (u64, bool) {
     let p = i / 2
@@ -169,6 +266,15 @@ fn byte_at(r: u64, i: u64) -> u64 {
 fn put_half(mut out: [u8], at: u64, src: [u8], from: u64) {
     out[at] = src[from]
     out[at + 1] = src[from + 1]
+}
+
+/// 32 nibbles of row `r` from 16 bytes.
+fn put_steps(mut g: [u8], start: u64, r: u64, s: [u8]) {
+    for i in 0..32u64 {
+        let v = if i < 16 { s[i] & 15 } else { s[i - 16] >> 4 }
+        let (at, upper) = mx_at(r, i)
+        g[start + at] = g[start + at] | if upper { v << 4 } else { v }
+    }
 }
 
 /// Moves `rows` rows of `src` into packed order. `out` has `Fmt.bytes` bytes and may hold anything.
@@ -199,6 +305,25 @@ fn pack_row(kind: u32, f: llmlab.kern.Fmt, from: [u8], r: u64, cols: u64, mut wh
                 g[at + 1] = (bits >> 8).to_u8()
                 g[at + 2] = (bits >> 16).to_u8()
                 g[at + 3] = (bits >> 24).to_u8()
+            }
+        }
+        .Short | .Brain => { for c in 0..cols { put_half(mut g, c * 16 + r * 2, from, c * 2) } }
+        .Bent => {
+            for b in 0..cols / 32 {
+                let s = from[b * 18..b * 18 + 18]
+                put_half(mut g, b * 144 + r * 2, s, 0)
+                put_steps(mut g, b * 144 + 16, r, s[2..18])
+            }
+        }
+        .Curve => {
+            for b in 0..cols / 256 {
+                let s = from[b * 136..b * 136 + 136]
+                put_half(mut g, b * 1104 + r * 2, s, 0)
+                for j in 0..8u64 {
+                    let part = b * 1104 + 16 + j * 136
+                    g[part + r] = factor(s, j).to_u8()
+                    put_steps(mut g, part + 8, r, s[8 + j * 16..24 + j * 16])
+                }
             }
         }
         .Nib => {
@@ -247,6 +372,56 @@ fn pack_row(kind: u32, f: llmlab.kern.Fmt, from: [u8], r: u64, cols: u64, mut wh
                         let (at, upper) = nib_at(r, i)
                         g[part + 16 + at] = g[part + 16 + at] | if upper { v << 4 } else { v }
                     }
+                }
+            }
+        }
+        .Five => {
+            for b in 0..cols / 256 {
+                let s = from[b * 176..b * 176 + 176]
+                let base = b * 1440
+                put_half(mut g, base + r * 2, s, 0)
+                put_half(mut g, base + 16 + r * 2, s, 2)
+                for j in 0..8u64 {
+                    let part = base + 32 + j * 176
+                    let (ls, lm) = small(s[4..16], j)
+                    g[part + r] = ls
+                    g[part + 8 + r] = lm
+                    for i in 0..32u64 {
+                        let v = five_of(s, j * 32 + i)
+                        set_bits(mut g, part + 16, r, i, 4, v & 15)
+                        set_bits(mut g, part + 144, r, i, 1, v >> 4)
+                    }
+                }
+            }
+        }
+        .Three => {
+            for b in 0..cols / 256 {
+                let s = from[b * 110..b * 110 + 110]
+                let base = b * 912
+                put_half(mut g, base + r * 2, s, 108)
+                for j in 0..8u64 {
+                    let part = base + 16 + j * 112
+                    g[part + r] = third(s[96..108], j * 2).to_u8()
+                    g[part + 8 + r] = third(s[96..108], j * 2 + 1).to_u8()
+                    for i in 0..32u64 {
+                        let v = three_of(s, j * 32 + i)
+                        set_bits(mut g, part + 16, r, i, 1, v >> 2)
+                        set_bits(mut g, part + 48, r, i, 2, v & 3)
+                    }
+                }
+            }
+        }
+        .Two => {
+            for b in 0..cols / 256 {
+                let s = from[b * 84..b * 84 + 84]
+                let base = b * 672
+                put_half(mut g, base + r * 2, s, 80)
+                put_half(mut g, base + 16 + r * 2, s, 82)
+                for j in 0..8u64 {
+                    let part = base + 32 + j * 80
+                    g[part + r] = s[j * 2]
+                    g[part + 8 + r] = s[j * 2 + 1]
+                    for i in 0..32u64 { set_bits(mut g, part + 16, r, i, 2, two_of(s[16..80], j * 32 + i)) }
                 }
             }
         }

@@ -7,7 +7,8 @@
 /// Layout: 8 bytes of magic, the length of the header as `u64`, the header as JSON, then the pieces.
 namespace llmlab.pack
 
-pub const MAGIC: [u8; 8] = [76, 76, 77, 76, 65, 66, 48, 49]
+/// `LLMLAB` and the version of the layout. Files of version 1 can still be read.
+pub const MAGIC: [u8; 8] = [76, 76, 77, 76, 65, 66, 48, 50]
 const ALIGN: u64 = 4096
 
 /// What went wrong, for the person who runs the program.
@@ -74,6 +75,45 @@ pub struct Matrix { name: str, fmt: u64, rows: u64, cols: u64, piece: Piece }
 @derive(std.Json, Copy)
 pub struct Experts { layer: u64, at: u64, stride: u64, fmt_in: u64, fmt_down: u64, in_bytes: u64, bytes: u64 }
 
+/// What models of the kind `qwen4exp` have besides.
+@derive(std.Json)
+pub struct Four {
+    /// Residual streams, and the rank of what mixes them.
+    streams: u64,
+    low: u64,
+    /// Numbers of a head that turn with its position.
+    rot: u64,
+    /// Which layers have a gated delta net instead of attention, and its shape: columns of the convolution, numbers of a head, heads of
+    /// keys and of values.
+    linear: Vec<bool>,
+    conv: u64,
+    state: u64,
+    keys: u64,
+    values: u64,
+    /// The index that chooses which earlier tokens attention looks at: blocks of `block` tokens, `budget` tokens in all.
+    index_heads: u64,
+    index_dim: u64,
+    block: u64,
+    budget: u64,
+    shared_ff: u64,
+    /// The layer that also gets something for each pair and triple of words, or 65535 without one. Their table has rows of `grams_dim`
+    /// numbers, in `per_gram` parts for pairs and as many for triples.
+    grams_layer: u64,
+    grams: u64,
+    per_gram: u64,
+    grams_dim: u64,
+    grams_conv: u64,
+    grams_end: u64,
+    multipliers: Vec<u64>,
+    offsets: Vec<u64>,
+    sizes: Vec<u64>,
+    table_kind: u32,
+    table: Piece,
+    table_scale: f64,
+    /// Layers after the last one that guess a token further.
+    ahead: u64,
+}
+
 @derive(std.Json)
 pub struct Header {
     config: Config,
@@ -83,6 +123,7 @@ pub struct Header {
     /// The token embeddings as the GGUF file had them. The engine reads the rows it needs.
     embd_kind: u32,
     embd: Piece,
+    @std.Json(default: true) four: Vec<Four>,
 }
 
 pub fn Header.empty() -> Header {
@@ -91,7 +132,7 @@ pub fn Header.empty() -> Header {
         config: Config { arch: "", layers: 0, embd: 0, heads: 0, kv_heads: 0, head_dim: 0, ff: 0, vocab: 0, experts: 0, experts_used: 0, expert_ff: 0,
             rms_eps: 0.0, rope_base: 0.0, yarn: 0.0, yarn_size: 1.0, rope_orig: 0, rope_linear: 1.0, window: 0, window_every: 2, train_ctx: 0, name: "" },
         vocab: Vocab { pre: "", bos: -1, eos: -1, eot: -1, add_bos: false, template: "", ends: p, texts: p, kinds: p, singles: p, merges: p, words: p },
-        matrices: [], experts: [], embd_kind: 0, embd: p,
+        matrices: [], experts: [], embd_kind: 0, embd: p, four: [],
     }
 }
 
@@ -115,7 +156,7 @@ fn Piece.within(p: Piece, size: u64, what: str) fails { Problem } {
 
 /// Refuses sizes that no model has, so that what follows can multiply them without a care.
 pub fn Config.check(c: Config) fails { Problem } {
-    let known = match c.arch { "llama" | "qwen2" | "qwen3" | "qwen3moe" | "gpt-oss" => true, _ => false }
+    let known = match c.arch { "llama" | "qwen2" | "qwen3" | "qwen3moe" | "qwen4exp" | "gpt-oss" => true, _ => false }
     if !known { fail Problem { message: "the architecture ${c.arch} isn't supported yet" } }
     if c.layers == 0 || c.layers > 4096 { fail bad("${c.layers} layers") }
     if c.embd == 0 || c.embd > 262144 { fail bad("an embedding of ${c.embd} numbers") }
@@ -137,6 +178,12 @@ fn table(len: u64, each: u64) -> bool { len >= each && len % each == 0 && (len /
 
 /// Whether matrix `name` is there, has this shape, and lies in the file.
 fn Header.shaped(h: Header, name: str, rows: u64, cols: u64, needed: bool, size: u64) fails { Problem } {
+    // Norms and biases are read as numbers, the others as packed rows.
+    h.fits(name, rows, cols, needed, size, name.contains("norm") || name.ends_with(".bias") || name.contains("sinks"))?
+}
+
+/// The same for a matrix that is stored as numbers if `plain`, and otherwise as packed rows.
+fn Header.fits(h: Header, name: str, rows: u64, cols: u64, needed: bool, size: u64, plain: bool) fails { Problem } {
     let i = h.find(name) ?? { if needed { fail bad("it has no $name") }; return }
     let m = h.matrices[i]
     if m.rows != rows || m.cols != cols { fail bad("$name has ${m.rows} rows of ${m.cols} numbers, not $rows of $cols") }
@@ -147,16 +194,105 @@ fn Header.shaped(h: Header, name: str, rows: u64, cols: u64, needed: bool, size:
         f.bytes(rows, cols)
     }
     if m.piece.len != len { fail bad("$name has the wrong size") }
-    // Norms and biases are read as numbers, the others as packed rows.
-    if (m.fmt == PLAIN) != (name.contains("norm") || name.ends_with(".bias") || name.contains("sinks")) { fail bad("$name has the wrong format") }
+    if (m.fmt == PLAIN) != plain { fail bad("$name has the wrong format") }
 }
+
+/// Checks one of the parts of a stacked matrix, of which there may be one or two.
+fn Header.stacked(h: Header, joint: str, a: str, rows_a: u64, b: str, rows_b: u64, cols: u64, size: u64) fails { Problem } {
+    if h.find(joint) is .Some(_) { h.fits(joint, rows_a + rows_b, cols, true, size, false)?; return }
+    h.fits(a, rows_a, cols, true, size, false)?
+    h.fits(b, rows_b, cols, true, size, false)?
+}
+
+fn Header.check_mixer(h: Header, name: str, inject: bool, size: u64) fails { Problem } {
+    let f = h.four[0]
+    let wide = h.config.embd * f.streams
+    h.fits("${name}_norm.weight", 1, wide, true, size, true)?
+    if inject { h.stacked("${name}_down_inject.weight", "${name}_down.weight", f.low, "${name}_inject.weight", f.streams, wide, size)? }
+    else { h.fits("${name}_down.weight", f.low, wide, true, size, false)? }
+    h.fits("${name}_up.weight", wide, f.low, true, size, false)?
+}
+
+/// What only `qwen4exp` has.
+fn Header.check_four(h: Header, size: u64) fails { Problem, llmlab.repack.Unsupported } {
+    let c = h.config
+    let (e, d) = (c.embd, c.head_dim)
+    if h.four.len() != 1 { fail bad("it has no settings for this architecture") }
+    let f = h.four[0]
+    if f.streams < 2 || f.streams > 16 || f.low == 0 || f.low > 65536 { fail bad("${f.streams} residual streams") }
+    if f.rot == 0 || f.rot % 2 != 0 || f.rot > d || f.rot > f.index_dim { fail bad("heads that turn ${f.rot} numbers") }
+    if f.conv < 2 || f.conv > 64 || f.state == 0 || f.state > 1024 || f.state % 8 != 0 || f.keys == 0 || f.keys > 1024 || f.values == 0 || f.values > 1024 || f.values % f.keys != 0 {
+        fail bad("a delta net of ${f.values} heads of ${f.state} numbers")
+    }
+    if f.index_heads == 0 || f.index_heads > 1024 || f.index_dim == 0 || f.index_dim > 4096 || f.index_dim % 8 != 0 || f.block < 2 || f.block > 32 || f.budget < f.block || f.budget > 1048576 || f.budget % f.block != 0 {
+        fail bad("the index of attention")
+    }
+    if f.shared_ff == 0 || f.shared_ff > 4194304 || f.ahead > 1 || c.experts == 0 || f.linear.len() != c.layers + f.ahead { fail bad("the layers") }
+    if f.grams_layer != 65535 {
+        let heads = f.offsets.len()
+        if f.grams_layer >= c.layers || !f.linear[f.grams_layer] || f.grams < 2 || f.grams > 8 || f.per_gram == 0 || f.per_gram > 64 || heads != (f.grams - 1) * f.per_gram || f.sizes.len() != heads
+            || f.multipliers.len() < f.grams || f.grams_dim == 0 || f.grams_dim > 262144 || f.grams_dim * heads != e || f.grams_conv < 2 || f.grams_conv > 64 { fail bad("the table of word pairs") }
+        let row = llmlab.repack.row_bytes(f.table_kind, f.grams_dim)?
+        f.table.within(size, "the table of word pairs")?
+        for i in 0..heads { if f.sizes[i] == 0 || f.sizes[i] > 4294967296 || f.offsets[i] > 4294967296 || (f.offsets[i] + f.sizes[i]) * row > f.table.len { fail bad("the table of word pairs") } }
+        if !(f.table_scale.abs() < 1.0e15) { fail bad("the table of word pairs") }
+        let b = "blk.${f.grams_layer}"
+        h.fits("$b.ple_key.weight", e * f.streams, e, true, size, false)?
+        h.fits("$b.ple_value.weight", e, e, true, size, false)?
+        for x in ["key", "query", "conv"] { h.fits("$b.ple_norm_$x.weight", 1, e * f.streams, true, size, true)? }
+        h.fits("$b.ple_conv1d.weight", 1, e * f.streams * f.grams_conv, true, size, true)?
+    }
+    let (kd, vd) = (f.keys * f.state, f.values * f.state)
+    for l in 0..c.layers + f.ahead {
+        let b = "blk.$l"
+        h.check_mixer("$b.hc_attn", true, size)?
+        h.check_mixer("$b.hc_ffn", true, size)?
+        if f.linear[l] {
+            h.stacked("$b.attn_qkv_gate.weight", "$b.attn_qkv.weight", kd * 2 + vd, "$b.attn_gate.weight", vd, e, size)?
+            h.stacked("$b.ssm_beta_alpha.weight", "$b.ssm_beta.weight", f.values, "$b.ssm_alpha.weight", f.values, e, size)?
+            h.fits("$b.ssm_conv1d.weight", 1, (kd * 2 + vd) * f.conv, true, size, true)?
+            h.fits("$b.ssm_dt.bias", 1, f.values, true, size, true)?
+            h.fits("$b.ssm_a", 1, f.values, true, size, true)?
+            h.fits("$b.ssm_norm.weight", 1, f.state, true, size, true)?
+            h.fits("$b.ssm_out.weight", e, vd, true, size, false)?
+        } else {
+            h.fits("$b.attn_q.weight", c.heads * d * 2, e, true, size, false)?
+            h.fits("$b.attn_k.weight", c.kv_heads * d, e, true, size, false)?
+            h.fits("$b.attn_v.weight", c.kv_heads * d, e, true, size, false)?
+            h.fits("$b.attn_output.weight", e, c.heads * d, true, size, false)?
+            h.fits("$b.attn_q_norm.weight", 1, d, true, size, true)?
+            h.fits("$b.attn_k_norm.weight", 1, d, true, size, true)?
+            h.fits("$b.indexer.q_proj.weight", f.index_heads * f.index_dim, e, true, size, false)?
+            h.fits("$b.indexer.k_proj.weight", f.index_dim, e, true, size, false)?
+            h.fits("$b.indexer.q_norm.weight", 1, f.index_dim, true, size, true)?
+            h.fits("$b.indexer.k_norm.weight", 1, f.index_dim, true, size, true)?
+        }
+        h.fits("$b.ffn_gate_inp.weight", c.experts, e, true, size, false)?
+        h.fits("$b.ffn_gate_inp_shexp.weight", 1, e, true, size, true)?
+        h.fits("$b.ffn_gate_shexp.weight", f.shared_ff, e, true, size, false)?
+        h.fits("$b.ffn_up_shexp.weight", f.shared_ff, e, true, size, false)?
+        h.fits("$b.ffn_down_shexp.weight", e, f.shared_ff, true, size, false)?
+    }
+    if f.ahead > 0 {
+        let b = "blk.${c.layers}.nextn"
+        h.fits("$b.eh_proj.weight", e, e * 2, true, size, false)?
+        h.fits("$b.enorm.weight", 1, e, true, size, true)?
+        h.fits("$b.hnorm.weight", 1, e * f.streams, true, size, true)?
+        h.check_mixer("$b.hc_head", false, size)?
+    }
+    h.check_mixer("output_hc", false, size)?
+}
+
+/// Layers with experts, those that guess ahead included.
+pub fn Header.depth(h: Header) -> u64 { h.config.layers + if h.four.len() > 0 { h.four[0].ahead } else { 0 } }
 
 /// Checks everything that the engine relies on, for a file of `size` bytes.
 pub fn Header.check(h: Header, size: u64) fails { Problem, llmlab.repack.Unsupported } {
     let c = h.config
     c.check()?
     let (e, d) = (c.embd, c.head_dim)
-    for l in 0..c.layers {
+    if c.arch == "qwen4exp" { h.check_four(size)? }
+    for l in 0..if c.arch == "qwen4exp" { 0 } else { c.layers } {
         let b = "blk.$l"
         h.shaped("$b.attn_norm.weight", 1, e, true, size)?
         h.shaped(if c.arch == "gpt-oss" { "$b.post_attention_norm.weight" } else { "$b.ffn_norm.weight" }, 1, e, true, size)?
@@ -183,9 +319,9 @@ pub fn Header.check(h: Header, size: u64) fails { Problem, llmlab.repack.Unsuppo
             h.shaped("$b.ffn_down.weight", e, c.ff, true, size)?
         }
     }
-    h.shaped("output_norm.weight", 1, e, true, size)?
+    if c.arch != "qwen4exp" { h.shaped("output_norm.weight", 1, e, true, size)? }
     h.shaped("output.weight", c.vocab, e, true, size)?
-    if h.experts.len() != (if c.experts > 0 { c.layers } else { 0 }) { fail bad("experts for ${h.experts.len()} layers") }
+    if h.experts.len() != (if c.experts > 0 { h.depth() } else { 0 }) { fail bad("experts for ${h.experts.len()} layers") }
     for x in h.experts {
         let what = "layer ${x.layer}'s experts"
         let fi = llmlab.kern.Fmt.from_code(x.fmt_in) ?? fail bad("$what have an unknown format")
@@ -222,7 +358,9 @@ pub fn read_to(fd: std.os.Fd, at: u64, len: u64, mut b: std.bytes.Bytes) needs {
 pub fn open_header(fd: std.os.Fd) -> Header needs { std.sys.Fs } fails { std.sys.IoError, Problem, llmlab.repack.Unsupported } {
     let start = read(fd, 0, 16)?
     let b = start.view_of()
-    for i in 0..8u64 { if b[i] != MAGIC[i] { fail Problem { message: "not a packed model: run `llm-lab pack model.gguf model.llm` first" } } }
+    for i in 0..6u64 { if b[i] != MAGIC[i] { fail Problem { message: "not a packed model: run `llm-lab pack model.gguf model.llm` first" } } }
+    let version = (b[6].to_u64().wrapping_sub(48)) * 10 + b[7].to_u64().wrapping_sub(48)
+    if version == 0 || version > 2 { fail Problem { message: "this packed model has layout $version, and this llm-lab knows 1 and 2: update llm-lab, or make the file again with `llm-lab pack model.gguf model.llm`" } }
     let len: u64 = 0
     for i in 0..8u64 { len = len | (b[8 + i].to_u64() << (i * 8).to_u32()) }
     if len > 67108864 { fail Problem { message: "the header is too large" } }
@@ -244,6 +382,53 @@ fn Source.need(s: Source, arch: str, key: str) -> u64 fails { Problem } {
     let v = s.u64_or("$arch.$key", std.u64.MAX)
     if v == std.u64.MAX { fail Problem { message: "the model file has no $arch.$key" } }
     v
+}
+
+/// An array of whole numbers or of yes and no, or nothing.
+fn Source.list(s: Source, key: str) -> Vec<u64> {
+    let .Some(a) = gguf.get_array_info(s.head, key) else { return [] }
+    let size: u64 = match a.elem_type { .Bool | .Uint8 | .Int8 => 1, .Uint16 | .Int16 => 2, .Uint32 | .Int32 => 4, .Uint64 | .Int64 => 8, _ => return [] }
+    if a.count > 65536 || a.data_offset + a.count * size > s.head.len() { return [] }
+    let out: Vec<u64> = []
+    for i in 0..a.count {
+        let x: u64 = 0
+        for j in 0..size { x = x | (s.head[a.data_offset + i * size + j].to_u64() << (j * 8)) }
+        out.push(x)
+    }
+    out
+}
+
+fn four(s: Source, c: Config, ahead: u64) -> Four fails { Problem } {
+    let a = c.arch
+    let ratios = s.list("$a.attention.compress_ratios")
+    let named = s.list("$a.attention.recurrent_layers")
+    let every = s.u64_or("$a.full_attention_interval", 4)
+    if every == 0 { fail bad("its layers") }
+    let linear: Vec<bool> = []
+    let block: u64 = 0
+    for l in 0..c.layers + ahead {
+        linear.push(if named.len() > l { named[l] != 0 } else { l < c.layers && (l + 1) % every != 0 })
+        if !linear[l] {
+            let r = if ratios.len() > l { ratios[l] } else { 0 }
+            if r == 0 || (block != 0 && r != block) { fail Problem { message: "layers with attention but without its index aren't supported yet" } }
+            block = r
+        }
+    }
+    let layers = s.list("$a.ple.layers")
+    if layers.len() > 1 { fail Problem { message: "more than one table of word pairs isn't supported yet" } }
+    let grams = layers.len() == 1
+    let scale = s.tensors.contains("per_layer_token_embd.scale")
+    if scale { fail Problem { message: "a table of word pairs in FP8 isn't supported yet" } }
+    Four {
+        streams: s.need(a, "hyper_connection.count")?, low: s.need(a, "hyper_connection.low_rank")?, rot: s.u64_or("$a.rope.dimension_count", c.head_dim),
+        linear: move linear, conv: s.need(a, "ssm.conv_kernel")?, state: s.need(a, "ssm.state_size")?, keys: s.need(a, "ssm.group_count")?, values: s.need(a, "ssm.time_step_rank")?,
+        index_heads: s.need(a, "attention.indexer.head_count")?, index_dim: s.need(a, "attention.indexer.key_length")?, block, budget: s.need(a, "attention.indexer.top_k")?,
+        shared_ff: s.u64_or("$a.expert_shared_feed_forward_length", c.ff),
+        grams_layer: if grams { layers[0] } else { 65535 }, grams: s.u64_or("$a.ple.ngram_size", 0), per_gram: s.u64_or("$a.ple.heads_per_ngram", 0),
+        grams_dim: s.u64_or("$a.embedding_length_per_layer_input", 0), grams_conv: s.u64_or("$a.ple.conv_kernel", 0), grams_end: s.u64_or("$a.ple.eos_token_id", 0),
+        multipliers: s.list("$a.ple.layer_multipliers"), offsets: s.list("$a.ple.head_offsets"), sizes: s.list("$a.ple.head_vocab_sizes"),
+        table_kind: 0, table: Piece { at: 0, len: 0 }, table_scale: 1.0, ahead,
+    }
 }
 
 fn Source.text(s: Source, key: str) -> str { gguf.get_str(s.head, key) ?? "" }
@@ -283,7 +468,7 @@ fn Writer.put(mut w: Writer, b: [u8]) -> Piece needs { std.sys.Fs } fails { std.
 
 fn config(s: Source) -> Config fails { Problem } {
     let a = s.text("general.architecture")
-    let known = match a { "llama" | "qwen2" | "qwen3" | "qwen3moe" | "gpt-oss" => true, _ => false }
+    let known = match a { "llama" | "qwen2" | "qwen3" | "qwen3moe" | "qwen4exp" | "gpt-oss" => true, _ => false }
     if !known { fail Problem { message: "the architecture $a isn't supported yet" } }
     let embd = s.need(a, "embedding_length")?
     let heads = s.need(a, "attention.head_count")?
@@ -294,13 +479,15 @@ fn config(s: Source) -> Config fails { Problem } {
     if scaling != "" && scaling != "none" && scaling != "yarn" && scaling != "linear" { fail Problem { message: "RoPE scaling $scaling isn't supported yet" } }
     if s.tensors.contains("rope_freqs.weight") { fail Problem { message: "RoPE factors (Llama 3.1 and newer) aren't supported yet" } }
     let experts = s.u64_or("$a.expert_count", 0)
-    if experts > 0 && a != "qwen3moe" && a != "gpt-oss" { fail Problem { message: "a mixture of experts in $a isn't supported yet" } }
+    if experts > 0 && a != "qwen3moe" && a != "qwen4exp" && a != "gpt-oss" { fail Problem { message: "a mixture of experts in $a isn't supported yet" } }
     let ff = s.u64_or("$a.feed_forward_length", 0)
     let used = s.u64_or("$a.expert_used_count", 0)
     let wide: u64 = 0
-    if experts > 0 { wide = (s.tensors.get("blk.0.ffn_gate_exps.weight") catch { _ => fail Problem { message: "the model has no blk.0.ffn_gate_exps.weight" } }).dims[1] }
+    if experts > 0 {
+        wide = (s.tensors.get("blk.0.ffn_down_exps.weight") catch { _ => fail Problem { message: "the model has no blk.0.ffn_down_exps.weight" } }).dims[0]
+    }
     Config {
-        layers: s.need(a, "block_count")?, embd, heads,
+        layers: s.need(a, "block_count")?.saturating_sub(s.u64_or("$a.nextn_predict_layers", 0)), embd, heads,
         kv_heads: s.u64_or("$a.attention.head_count_kv", heads),
         head_dim: s.u64_or("$a.attention.key_length", embd / heads),
         ff, vocab: vocab.dims[1], experts, experts_used: used,
@@ -455,7 +642,24 @@ needs { std.sys.Fs } fails { std.sys.IoError, Problem, llmlab.repack.Unsupported
     llmlab.repack.to_f32(t.elem_type, src.view_of(), mut v)?
     let out: Vec<u8> = []
     for x in v { out.push_u32_le(x.to_bits()) }
-    Matrix { name: name.clone(), fmt: PLAIN, rows: t.dims[1], cols: t.dims[0], piece: w.put(out)? }
+    // Tables of a number for each stream or channel become one row, except the biases of experts.
+    let flat = name.contains("_norm") || name.contains("conv1d")
+    Matrix { name: name.clone(), fmt: PLAIN, rows: if flat { 1 } else { t.dims[1] }, cols: if flat { n } else { t.dims[0] }, piece: w.put(out)? }
+}
+
+/// Copies a tensor as it is.
+fn Writer.carry(mut w: Writer, s: Source, t: gguf.TensorInfo) -> Piece needs { std.sys.Fs } fails { std.sys.IoError, Problem, llmlab.repack.Unsupported } {
+    let raw = llmlab.repack.row_bytes(t.elem_type, t.dims[0])? * t.dims[1]
+    let p = Piece { at: (w.at + ALIGN - 1) / ALIGN * ALIGN, len: raw }
+    w.at = p.at
+    let done: u64 = 0
+    while done < raw {
+        let b = read(s.fd, s.info.data_offset + t.offset + done, std.num.min(SLAB, raw - done))?
+        let _ = std.sys.Fs.write_at(w.fd, w.at, b.view_of())?
+        w.at += b.len()
+        done += b.len()
+    }
+    p
 }
 
 /// Where the experts of a tensor are.
@@ -469,8 +673,16 @@ fn slices(s: Source, name: str) -> Slices fails { Problem, llmlab.repack.Unsuppo
 
 fn experts(s: Source, mut w: Writer, layer: u64, count: u64) -> Experts
 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Problem, llmlab.repack.Unsupported } {
-    let gate = slices(s, "blk.$layer.ffn_gate_exps.weight")?
-    let up = slices(s, "blk.$layer.ffn_up_exps.weight")?
+    let joint = s.tensors.contains("blk.$layer.ffn_gate_up_exps.weight")
+    let gate = slices(s, if joint { "blk.$layer.ffn_gate_up_exps.weight" } else { "blk.$layer.ffn_gate_exps.weight" })?
+    let up = if joint { gate } else { slices(s, "blk.$layer.ffn_up_exps.weight")? }
+    if joint {
+        // One tensor has both: the gate's rows, then the others, for each expert.
+        gate.each /= 2
+        gate.rows /= 2
+        up = Slices { at: gate.at + gate.each, each: gate.each, kind: gate.kind, rows: gate.rows, cols: gate.cols }
+    }
+    let far: u64 = if joint { 2 } else { 1 }
     let down = slices(s, "blk.$layer.ffn_down_exps.weight")?
     let fi = llmlab.repack.target(gate.kind)?
     let fd = llmlab.repack.target(down.kind)?
@@ -483,15 +695,16 @@ needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Problem, llmlab.r
     let e: u64 = 0
     while e < count {
         let n = std.num.min(batch, count - e)
-        let a = read(s.fd, gate.at + e * gate.each, n * gate.each)?
-        let b = read(s.fd, up.at + e * up.each, n * up.each)?
+        let a = read(s.fd, gate.at + e * gate.each * far, n * gate.each * far)?
+        let b = if joint { a } else { read(s.fd, up.at + e * up.each, n * up.each)? }
+        let skip = if joint { gate.each } else { 0 }
         let c = read(s.fd, down.at + e * down.each, n * down.each)?
         let (va, vb, vc) = (a.view_of(), b.view_of(), c.view_of())
         let out: Vec<u8> = Vec.filled(n * stride, 0)
         let bad = std.sync.Atomic.new(false)
         std.tasks.par_for_chunks_mut(mut out, stride) { i, mut o =>
-            llmlab.repack.matrix(gate.kind, va[i * gate.each..(i + 1) * gate.each], gate.rows, gate.cols, mut o[0..half]) catch { _ => bad.store(true, .Relaxed) }
-            llmlab.repack.matrix(up.kind, vb[i * up.each..(i + 1) * up.each], up.rows, up.cols, mut o[half..half * 2]) catch { _ => bad.store(true, .Relaxed) }
+            llmlab.repack.matrix(gate.kind, va[i * gate.each * far..i * gate.each * far + gate.each], gate.rows, gate.cols, mut o[0..half]) catch { _ => bad.store(true, .Relaxed) }
+            llmlab.repack.matrix(up.kind, vb[i * up.each * far + skip..i * up.each * far + skip + up.each], up.rows, up.cols, mut o[half..half * 2]) catch { _ => bad.store(true, .Relaxed) }
             llmlab.repack.matrix(down.kind, vc[i * down.each..(i + 1) * down.each], down.rows, down.cols, mut o[half * 2..bytes]) catch { _ => bad.store(true, .Relaxed) }
         }
         if bad.load(.Relaxed) { fail Problem { message: "the experts of layer $layer can't be packed" } }
@@ -543,33 +756,35 @@ needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Pr
     let list: Vec<Matrix> = []
     let ex: Vec<Experts> = []
     let e = s.tensors.get("token_embd.weight") catch { _ => fail Problem { message: "the model has no token_embd.weight" } }
-    let raw = llmlab.repack.row_bytes(e.elem_type, e.dims[0])? * e.dims[1]
-    let embd = Piece { at: (w.at + ALIGN - 1) / ALIGN * ALIGN, len: raw }
-    w.at = embd.at
-    let done: u64 = 0
-    while done < raw {
-        let b = read(s.fd, s.info.data_offset + e.offset + done, std.num.min(SLAB, raw - done))?
-        let _ = std.sys.Fs.write_at(w.fd, w.at, b.view_of())?
-        w.at += b.len()
-        done += b.len()
+    let embd = w.carry(s, e)?
+    let extra: Vec<Four> = []
+    if c.arch == "qwen4exp" {
+        let f = four(s, c, s.u64_or("${c.arch}.nextn_predict_layers", 0))?
+        if f.grams_layer != 65535 {
+            let t = s.tensors.get("per_layer_token_embd.weight") catch { _ => fail Problem { message: "the model has no table of word pairs" } }
+            f.table_kind = t.elem_type
+            f.table = w.carry(s, t)?
+        }
+        extra.push(move f)
     }
+    let depth = c.layers + if extra.len() > 0 { extra[0].ahead } else { 0 }
     let it = gguf.TensorIter.new(s.info)
     while it.next(s.head) is .Some(t) {
         let name = t.name.to_str(s.head) ?? ""
-        if name.ends_with("_exps.weight") || name == "token_embd.weight" { continue }
+        if name.ends_with("_exps.weight") || name == "token_embd.weight" || name == "per_layer_token_embd.weight" { continue }
         // Some files give every tensor four dimensions.
         if t.dims[2] != 1 || t.dims[3] != 1 { fail Problem { message: "the tensor $name isn't supported yet" } }
-        if t.dims[1] == 1 || name.ends_with(".bias") { list.push(plain(s, mut w, name, t)?) } else { list.push(matrix(s, mut w, name, t)?) }
+        if t.dims[1] == 1 || name.ends_with(".bias") || name.contains("_norm") || name.contains("conv1d") { list.push(plain(s, mut w, name, t)?) } else { list.push(matrix(s, mut w, name, t)?) }
     }
     // Models without an output matrix use their embeddings.
     if !s.tensors.contains("output.weight") { list.push(matrix(s, mut w, "output.weight", e)?) }
     if c.experts > 0 {
-        for layer in 0..c.layers {
+        for layer in 0..depth {
             ex.push(experts(s, mut w, layer, c.experts)?)
-            std.sys.Stdio.eprintln("packed the experts of layer ${layer + 1} of ${c.layers}")
+            std.sys.Stdio.eprintln("packed the experts of layer ${layer + 1} of $depth")
         }
     }
-    let h = Header { config: move c, vocab: move v, matrices: move list, experts: move ex, embd_kind: e.elem_type, embd }
+    let h = Header { config: move c, vocab: move v, matrices: move list, experts: move ex, embd_kind: e.elem_type, embd, four: move extra }
     let text = std.json.encode(h)
     if text.len() + 16 > HEAD_ROOM { fail Problem { message: "the header is too large" } }
     let start: Vec<u8> = []

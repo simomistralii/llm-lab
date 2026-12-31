@@ -21,6 +21,12 @@ pub fn bench_mx_4(mut b: std.perf.Bencher) -> u64 { row(.Mx, 4, mut b) }
 pub fn bench_byte_1(mut b: std.perf.Bencher) -> u64 { row(.Byte, 1, mut b) }
 pub fn bench_byte_4(mut b: std.perf.Bencher) -> u64 { row(.Byte, 4, mut b) }
 pub fn bench_half_1(mut b: std.perf.Bencher) -> u64 { row(.Half, 1, mut b) }
+pub fn bench_five_1(mut b: std.perf.Bencher) -> u64 { row(.Five, 1, mut b) }
+pub fn bench_five_4(mut b: std.perf.Bencher) -> u64 { row(.Five, 4, mut b) }
+pub fn bench_three_1(mut b: std.perf.Bencher) -> u64 { row(.Three, 1, mut b) }
+pub fn bench_three_4(mut b: std.perf.Bencher) -> u64 { row(.Three, 4, mut b) }
+pub fn bench_two_1(mut b: std.perf.Bencher) -> u64 { row(.Two, 1, mut b) }
+pub fn bench_two_4(mut b: std.perf.Bencher) -> u64 { row(.Two, 4, mut b) }
 pub fn bench_full_1(mut b: std.perf.Bencher) -> u64 { row(.Full, 1, mut b) }
 pub fn bench_full_4(mut b: std.perf.Bencher) -> u64 { row(.Full, 4, mut b) }
 pub fn bench_round(mut b: std.perf.Bencher) -> u64 {

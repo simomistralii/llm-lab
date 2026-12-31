@@ -162,6 +162,96 @@ PRODUCT(mul_knib)
     }
 END
 
+// Q5_K, like Q4_K, with the fifth bits of 32 columns in one word more. `h` starts at the bits for the pairs in `v`.
+INLINE float five8(u32 v, u32 h, const G float *x) {
+    float s = 0.0f;
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 4; k++) {
+        s = fma1((float)((v >> (k * 4) & 15) | (h >> k & 1) << 4), x[k * 2], s);
+        s = fma1((float)((v >> (k * 4 + 16) & 15) | (h >> (k + 16) & 1) << 4), x[k * 2 + 1], s);
+    }
+    return s;
+}
+PRODUCT(mul_five)
+    w += g * (cols / 256 * 1440);
+    for (u64 b = 0; b < cols / 256; b++, w += 1440) {
+        u32 v[40];
+        float d = at_f16(w + r * 2);
+        float low = at_f16(w + 16 + r * 2);
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 40; i++) v[i] = at_u32(w + 48 + i / 5 * 176 + i % 5 * 32 + r * 4);
+        float pos = 0.0f;
+        float neg = 0.0f;
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 8; j++, x += 32) {
+            const G u8 *f = w + 32 + j * 176;
+            const u32 *p = v + j * 5;
+            float i = five8(p[0], p[4], x) + five8(p[1], p[4] >> 4, x + 8) + five8(p[2], p[4] >> 8, x + 16) + five8(p[3], p[4] >> 12, x + 24);
+            pos = fma1((float)f[r], i, pos);
+            neg = fma1((float)f[8 + r], sum32(x), neg);
+        }
+        tot = tot + d * pos - low * neg;
+    }
+END
+
+INLINE float sum16(const G float *x) {
+    float s = 0.0f;
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 16; i++) s += x[i];
+    return s;
+}
+
+// 16 weights of two bits, and of a third one in `h` if there are any. The third bit stands for 4, and `less` is taken off each.
+INLINE float two16(u32 v, u32 h, float less, const G float *x) {
+    float s = 0.0f;
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 8; k++) {
+        s = fma1((float)((v >> (k * 2) & 3) | (h >> k & 1) << 2) - less, x[k * 2], s);
+        s = fma1((float)((v >> (k * 2 + 16) & 3) | (h >> (k + 16) & 1) << 2) - less, x[k * 2 + 1], s);
+    }
+    return s;
+}
+
+PRODUCT(mul_three)
+    w += g * (cols / 256 * 912);
+    for (u64 b = 0; b < cols / 256; b++, w += 912) {
+        u32 v[24];
+        float d = at_f16(w + r * 2);
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 24; i++) v[i] = at_u32(w + 32 + i / 3 * 112 + i % 3 * 32 + r * 4);
+        float pos = 0.0f;
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 8; j++, x += 32) {
+            const G u8 *f = w + 16 + j * 112;
+            pos = fma1((float)(signed char)f[r], two16(v[j * 3 + 1], v[j * 3], 4.0f, x), pos);
+            pos = fma1((float)(signed char)f[8 + r], two16(v[j * 3 + 2], v[j * 3] >> 8, 4.0f, x + 16), pos);
+        }
+        tot = fma1(d, pos, tot);
+    }
+END
+
+PRODUCT(mul_two)
+    w += g * (cols / 256 * 672);
+    for (u64 b = 0; b < cols / 256; b++, w += 672) {
+        u32 v[16];
+        float d = at_f16(w + r * 2);
+        float low = at_f16(w + 16 + r * 2);
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 16; i++) v[i] = at_u32(w + 48 + i / 2 * 80 + i % 2 * 32 + r * 4);
+        float pos = 0.0f;
+        float neg = 0.0f;
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 8; j++, x += 32) {
+            u32 a = w[32 + j * 80 + r], c = w[40 + j * 80 + r];
+            pos = fma1((float)(a & 15), two16(v[j * 2], 0, 0.0f, x), pos);
+            pos = fma1((float)(c & 15), two16(v[j * 2 + 1], 0, 0.0f, x + 16), pos);
+            neg = fma1((float)(a >> 4), sum16(x), neg);
+            neg = fma1((float)(c >> 4), sum16(x + 16), neg);
+        }
+        tot = tot + d * pos - low * neg;
+    }
+END
+
 // The sizes 0, 1, 2, 3, 4, 6, 8, 12 of MXFP4, doubled values of the format, with the sign in the fourth bit.
 INLINE float mx1(u32 v) {
     float m = (float)(u32)(0x0C08060403020100ull >> ((v & 7) * 8) & 255);

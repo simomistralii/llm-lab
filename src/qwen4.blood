@@ -1,0 +1,547 @@
+/// The forward pass of Qwen4 (`qwen4exp`).
+///
+/// Several copies of what the model thinks run side by side, and small mixers take one vector out of them before each step and put the
+/// result back. Three layers of four remember earlier tokens in a matrix of fixed size for each head (a gated delta net). The others have
+/// attention that looks only at the tokens which a small index picks. One layer also gets something for each pair and triple of words.
+namespace llmlab.qwen4
+
+/// Two matrices with the same input. The second is empty when a file has both in one.
+pub struct Stack { a: llmlab.model.Weights, b: llmlab.model.Weights }
+
+/// `down` ends with a row for each stream, but not for the last mixer.
+pub struct Mixer { norm: Vec<f32>, down: Stack, up: llmlab.model.Weights }
+
+/// A gated delta net. `inputs` gives queries, keys and values and then what the result is multiplied with, `gates` how much a head learns
+/// and then how much it forgets. The convolution has its numbers by age and then by channel.
+pub struct Linear { inputs: Stack, gates: Stack, conv: Vec<f32>, bias: Vec<f32>, decay: Vec<f32>, norm: Vec<f32>, out: llmlab.model.Weights }
+
+/// Attention with an index. `place` is its number among the layers that have it.
+pub struct Sparse {
+    place: u64,
+    q: llmlab.model.Weights, k: llmlab.model.Weights, v: llmlab.model.Weights, o: llmlab.model.Weights,
+    q_norm: Vec<f32>, k_norm: Vec<f32>,
+    index_q: llmlab.model.Weights, index_k: llmlab.model.Weights,
+    index_q_norm: Vec<f32>, index_k_norm: Vec<f32>,
+}
+
+pub struct Block {
+    before: Mixer, after: Mixer,
+    /// One of these has one element, the other none.
+    linear: Vec<Linear>, sparse: Vec<Sparse>,
+    /// The expert that every token uses.
+    shared: Vec<f32>, gate: llmlab.model.Weights, up: llmlab.model.Weights, down: llmlab.model.Weights,
+}
+
+pub struct Grams { key: llmlab.model.Weights, value: llmlab.model.Weights, norm_key: Vec<f32>, norm_query: Vec<f32>, norm_conv: Vec<f32>, conv: Vec<f32> }
+
+pub struct Net {
+    blocks: Vec<Block>,
+    grams: Vec<Grams>,
+    last: Mixer,
+    /// Radians per position.
+    turns: Vec<f64>,
+}
+
+/// What a session remembers besides keys and values. The vectors have one element for each layer.
+pub struct State {
+    /// The matrices of all heads of a delta net.
+    nets: Vec<Vec<Head>>,
+    /// The last inputs of its convolution, oldest first.
+    past: Vec<Vec<f32>>,
+    /// The sum of the index keys in the block that isn't full yet, and one key for each full block.
+    open: Vec<Vec<f32>>,
+    blocks: Vec<Vec<f32>>,
+    /// The last tokens, newest last, and the last inputs of the convolution over what they gave.
+    words: Vec<u32>,
+    said: Vec<f32>,
+}
+
+fn stack(mut l: llmlab.model.Loader, joint: str, a: str, b: str) -> Stack needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem } {
+    if l.head.find(joint) is .Some(_) { return Stack { a: l.weights(joint)?, b: llmlab.model.none() } }
+    Stack { a: l.weights(a)?, b: l.weights(b)? }
+}
+
+fn mixer(mut l: llmlab.model.Loader, name: str, inject: bool) -> Mixer needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem } {
+    let down = if inject { stack(mut l, "${name}_down_inject.weight", "${name}_down.weight", "${name}_inject.weight")? }
+        else { Stack { a: l.weights("${name}_down.weight")?, b: llmlab.model.none() } }
+    Mixer { norm: l.plain("${name}_norm.weight")?, down: move down, up: l.weights("${name}_up.weight")? }
+}
+
+/// Files have the numbers of a channel side by side.
+fn by_age(x: [f32], size: u64) -> Vec<f32> {
+    let n = x.len() / size
+    let out: Vec<f32> = Vec.filled(x.len(), 0.0)
+    for c in 0..n { for k in 0..size { out[k * n + c] = x[c * size + k] } }
+    out
+}
+
+pub fn load(mut l: llmlab.model.Loader) -> Net needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem } {
+    let c = l.head.config.clone()
+    let f = l.head.four[0].clone()
+    let blocks: Vec<Block> = []
+    let place: u64 = 0
+    for i in 0..c.layers {
+        let b = "blk.$i"
+        let linear: Vec<Linear> = []
+        let sparse: Vec<Sparse> = []
+        if f.linear[i] {
+            linear.push(Linear {
+                inputs: stack(mut l, "$b.attn_qkv_gate.weight", "$b.attn_qkv.weight", "$b.attn_gate.weight")?,
+                gates: stack(mut l, "$b.ssm_beta_alpha.weight", "$b.ssm_beta.weight", "$b.ssm_alpha.weight")?,
+                conv: by_age(l.plain("$b.ssm_conv1d.weight")?, f.conv), bias: l.plain("$b.ssm_dt.bias")?, decay: l.plain("$b.ssm_a")?,
+                norm: l.plain("$b.ssm_norm.weight")?, out: l.weights("$b.ssm_out.weight")?,
+            })
+        } else {
+            sparse.push(Sparse {
+                place, q: l.weights("$b.attn_q.weight")?, k: l.weights("$b.attn_k.weight")?, v: l.weights("$b.attn_v.weight")?, o: l.weights("$b.attn_output.weight")?,
+                q_norm: l.plain("$b.attn_q_norm.weight")?, k_norm: l.plain("$b.attn_k_norm.weight")?,
+                index_q: l.weights("$b.indexer.q_proj.weight")?, index_k: l.weights("$b.indexer.k_proj.weight")?,
+                index_q_norm: l.plain("$b.indexer.q_norm.weight")?, index_k_norm: l.plain("$b.indexer.k_norm.weight")?,
+            })
+            place += 1
+        }
+        blocks.push(Block {
+            before: mixer(mut l, "$b.hc_attn", true)?, after: mixer(mut l, "$b.hc_ffn", true)?, linear: move linear, sparse: move sparse,
+            shared: l.plain("$b.ffn_gate_inp_shexp.weight")?, gate: l.weights("$b.ffn_gate_shexp.weight")?, up: l.weights("$b.ffn_up_shexp.weight")?,
+            down: l.weights("$b.ffn_down_shexp.weight")?,
+        })
+    }
+    let grams: Vec<Grams> = []
+    if f.grams_layer < c.layers {
+        let b = "blk.${f.grams_layer}"
+        grams.push(Grams {
+            key: l.weights("$b.ple_key.weight")?, value: l.weights("$b.ple_value.weight")?,
+            norm_key: l.plain("$b.ple_norm_key.weight")?, norm_query: l.plain("$b.ple_norm_query.weight")?, norm_conv: l.plain("$b.ple_norm_conv.weight")?,
+            conv: by_age(l.plain("$b.ple_conv1d.weight")?, f.grams_conv),
+        })
+    }
+    let turns: Vec<f64> = []
+    for j in 0..f.rot / 2 { turns.push(std.f64.pow(c.rope_base, -2.0 * j.to_f64() / f.rot.to_f64())) }
+    Net { blocks: move blocks, grams: move grams, last: mixer(mut l, "output_hc", false)?, turns: move turns }
+}
+
+/// Layers that keep keys and values.
+pub fn kept(f: llmlab.pack.Four, layers: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..layers { if !f.linear[i] { n += 1 } }
+    n
+}
+
+pub fn State.new(c: llmlab.pack.Config, f: llmlab.pack.Four) -> State {
+    let nets: Vec<Vec<Head>> = []
+    let past: Vec<Vec<f32>> = []
+    let open: Vec<Vec<f32>> = []
+    let blocks: Vec<Vec<f32>> = []
+    for i in 0..c.layers {
+        let l = f.linear[i]
+        let heads: Vec<Head> = []
+        for _ in 0..if l { f.values } else { 0 } { heads.push(Head { net: Vec.filled(f.state * f.state, 0.0), out: [] }) }
+        nets.push(move heads)
+        past.push(Vec.filled(if l { (f.conv - 1) * (f.keys * 2 + f.values) * f.state } else { 0 }, 0.0))
+        open.push(Vec.filled(if l { 0 } else { f.index_dim }, 0.0))
+        blocks.push([])
+    }
+    let said = if f.grams_layer < c.layers { (f.grams_conv - 1) * f.grams * f.streams * c.embd } else { 0 }
+    State { nets: move nets, past: move past, open: move open, blocks: move blocks, words: [], said: Vec.filled(said, 0.0) }
+}
+
+/// Bytes of the state that don't grow with the text.
+pub fn State.bytes(s: State) -> u64 {
+    let n = s.said.len()
+    for l in 0..s.nets.len() {
+        n += s.past[l].len() + s.open[l].len()
+        for h in s.nets[l] { n += h.net.len() }
+    }
+    n * 4
+}
+
+@inline
+fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-x)) }
+
+/// The products with both matrices, one vector after the other.
+fn Stack.times(w: Stack, x: [f32], mut s: llmlab.model.Session) -> Vec<f32> needs { std.tasks.Tasks } {
+    let a = llmlab.model.times(w.a, x, mut s)
+    if w.b.rows == 0 { return move a }
+    let b = llmlab.model.times(w.b, x, mut s)
+    let (p, q) = (w.a.rows, w.b.rows)
+    let out: Vec<f32> = Vec.with_capacity(a.len() + b.len())
+    for t in 0..a.len() / p {
+        out.append_copy(a[t * p..(t + 1) * p].to_vec())
+        out.append_copy(b[t * q..(t + 1) * q].to_vec())
+    }
+    out
+}
+
+/// Every stream has its own length, but the weights are for all of them.
+fn norm_streams(x: [f32], w: [f32], e: u64, eps: f32, mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    let wide = w.len()
+    std.tasks.par_for_chunks_mut(mut out, wide) { t, mut o =>
+        for i in 0..wide / e { llmlab.math.norm(x[t * wide + i * e..t * wide + (i + 1) * e], w[i * e..(i + 1) * e], eps, mut o[i * e..(i + 1) * e]) }
+    }
+}
+
+/// One vector out of the streams of each token, and how much of the step's result each stream will get.
+fn Mixer.take(w: Mixer, h: [f32], c: llmlab.pack.Config, f: llmlab.pack.Four, mut s: llmlab.model.Session) -> (Vec<f32>, Vec<f32>) needs { std.tasks.Tasks } {
+    let (e, wide) = (c.embd, c.embd * f.streams)
+    let n = h.len() / wide
+    let x: Vec<f32> = Vec.filled(h.len(), 0.0)
+    norm_streams(h, w.norm, e, c.rms_eps.to_f32(), mut x)
+    let both = w.down.times(x, mut s)
+    let rows = both.len() / n
+    let part = 1.0 / f.streams.to_f32()
+    let low: Vec<f32> = Vec.with_capacity(n * f.low)
+    let give: Vec<f32> = []
+    for t in 0..n {
+        for i in 0..f.low { let v = both[t * rows + i] * part; low.push(v * sigmoid(v)) }
+        for i in f.low..rows { give.push(2.0 * sigmoid(both[t * rows + i] * part)) }
+    }
+    let gate = llmlab.model.times(w.up, low, mut s)
+    let out: Vec<f32> = Vec.filled(n * e, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, e) { t, mut o =>
+        for i in 0..f.streams {
+            let at = t * wide + i * e
+            llmlab.math.add_gated(mut o, x[at..at + e], gate[at..at + e], part)
+        }
+    }
+    (move out, move give)
+}
+
+/// Adds a step's result to the streams.
+fn give_back(mut h: Vec<f32>, x: [f32], give: [f32], e: u64) needs { std.tasks.Tasks } {
+    let streams = give.len() * e / x.len()
+    std.tasks.par_for_chunks_mut(mut h, e * streams) { t, mut o =>
+        for i in 0..streams { llmlab.math.add_scaled(mut o[i * e..(i + 1) * e], x[t * e..(t + 1) * e], give[t * streams + i]) }
+    }
+}
+
+/// A convolution of each channel with its own past. `past` moves on. `gap` is how many tokens apart its inputs are.
+fn conv(mut past: Vec<f32>, x: [f32], w: [f32], wide: u64, gap: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = x.len() / wide
+    let keep = past.len() / wide
+    let size = w.len() / wide
+    past.append_copy(x.to_vec())
+    let all = past.view_of()
+    let out: Vec<f32> = Vec.filled(x.len(), 0.0)
+    std.tasks.par_for_chunks_mut(mut out, wide) { t, mut o =>
+        for k in 0..size {
+            let from = (t + k * gap) * wide
+            llmlab.math.add_product(mut o, all[from..from + wide], w[k * wide..(k + 1) * wide])
+        }
+        llmlab.math.silu(mut o)
+    }
+    past = past[n * wide..(n + keep) * wide].to_vec()
+    out
+}
+
+/// Runs tokens through a delta net. `net` is the matrix of every head.
+fn Linear.run(w: Linear, x: [f32], f: llmlab.pack.Four, eps: f32, mut net: Vec<Head>, mut past: Vec<f32>, mut s: llmlab.model.Session) -> Vec<f32> needs { std.tasks.Tasks } {
+    let d = f.state
+    let mixed = (f.keys * 2 + f.values) * d
+    let both = w.inputs.times(x, mut s)
+    let gates = w.gates.times(x, mut s)
+    let n = gates.len() / (f.values * 2)
+    let rows = both.len() / n
+    let qkv: Vec<f32> = Vec.with_capacity(n * mixed)
+    for t in 0..n { qkv.append_copy(both[t * rows..t * rows + mixed].to_vec()) }
+    let y = conv(mut past, qkv, w.conv, mixed, 1)
+    for t in 0..n { for i in 0..f.keys * 2 {
+        let v = y.items.slice_mut(t * mixed + i * d, t * mixed + (i + 1) * d)
+        let by = 1.0 / (llmlab.math.dot(v, v) + eps).sqrt()
+        for j in 0..d { v[j] = v[j] * by }
+    } }
+    let found: Vec<f32> = Vec.filled(n * f.values * d, 0.0)
+    std.tasks.par_for_chunks_mut(mut net, 1) { i, mut o =>
+        llmlab.kern.size_f32(mut o[0].out, n * d)
+        let k_at = (i % f.keys) * d
+        for t in 0..n {
+            let g = gates[t * f.values * 2..(t + 1) * f.values * 2]
+            let learn = sigmoid(g[i])
+            let a = g[f.values + i] + w.bias[i]
+            let forget = std.f32.exp((if a > 20.0 { a } else { (1.0 + std.f32.exp(a)).ln() }) * w.decay[i])
+            let row = y[t * mixed..(t + 1) * mixed]
+            step(mut o[0], t, row[k_at..k_at + d], row[f.keys * d + k_at..f.keys * d + k_at + d], row[(f.keys * 2 + i) * d..(f.keys * 2 + i + 1) * d], learn, forget)
+        }
+    }
+    for i in 0..f.values {
+        for t in 0..n {
+            let z = both[t * rows + mixed + i * d..t * rows + mixed + (i + 1) * d]
+            let o = found.items.slice_mut((t * f.values + i) * d, (t * f.values + i + 1) * d)
+            llmlab.math.norm(net[i].out[t * d..(t + 1) * d], w.norm, eps, mut o)
+            llmlab.math.gate(mut o, z)
+        }
+    }
+    llmlab.model.times(w.out, found, mut s)
+}
+
+/// The matrix of one head, and what it found for the last tokens.
+pub struct Head { net: Vec<f32>, out: Vec<f32> }
+
+/// One token of one head: the matrix forgets a little, learns that `k` stands for `v`, and answers `q`.
+fn step(mut h: Head, t: u64, q: [f32], k: [f32], v: [f32], learn: f32, forget: f32) {
+    let d = q.len()
+    let by = 1.0 / d.to_f32().sqrt()
+    for j in 0..d {
+        let row = h.net.items.slice_mut(j * d, (j + 1) * d)
+        h.out[t * d + j] = llmlab.math.learn(mut row, k, q, v[j], learn, forget) * by
+    }
+}
+
+/// Tokens `from..to`.
+@derive(Copy) pub struct Run { from: u64, to: u64 }
+
+/// The `k`-th largest number.
+fn kth(x: [f32], k: u64) -> f32 {
+    let v = x.to_vec()
+    let from: u64 = 0
+    let to = v.len()
+    while true {
+        let p = v[(from + to) / 2]
+        // Larger numbers go to the front, then equal ones.
+        let a = from
+        let i = from
+        let b = to
+        while i < b {
+            let x = v[i]
+            if x > p { v[i] = v[a]; v[a] = x; a += 1; i += 1 }
+            else if x < p { b -= 1; v[i] = v[b]; v[b] = x }
+            else { i += 1 }
+        }
+        if k <= a { to = a } else if k <= b { return p } else { from = b }
+    }
+    0.0
+}
+
+/// The tokens that one token looks at: those of the best full blocks before it, and what follows the last full one.
+fn chosen(q: [f32], keys: [f32], f: llmlab.pack.Four, pos: u64) -> Vec<Run> {
+    let full = (pos + 1) / f.block
+    let want = f.budget / f.block
+    let out: Vec<Run> = []
+    if full <= want { return [Run { from: 0, to: pos + 1 }] }
+    let d = f.index_dim
+    let scores: Vec<f32> = Vec.with_capacity(full)
+    for b in 0..full {
+        let sum: f32 = 0.0
+        for h in 0..f.index_heads { sum += llmlab.math.dot(q[h * d..(h + 1) * d], keys[b * d..(b + 1) * d]).max(0.0) }
+        scores.push(sum)
+    }
+    let least = kth(scores, want)
+    let equal = want
+    for x in scores { if x > least { equal -= 1 } }
+    for b in 0..full {
+        if scores[b] < least { continue }
+        if scores[b] == least { if equal == 0 { continue }; equal -= 1 }
+        add_run(mut out, b * f.block, (b + 1) * f.block)
+    }
+    if full * f.block < pos + 1 { add_run(mut out, full * f.block, pos + 1) }
+    out
+}
+
+/// Runs that touch become one, but none crosses the border of a piece of the context.
+fn add_run(mut runs: Vec<Run>, from: u64, to: u64) {
+    let n = runs.len()
+    if n > 0 && runs[n - 1].to == from { runs[n - 1].to = to } else { runs.push(Run { from, to }) }
+}
+
+fn attend(m: llmlab.model.Model, w: Sparse, l: u64, x: [f32], cs: [f32], first: u64, mut st: State, mut s: llmlab.model.Session) -> Vec<f32>
+needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem } {
+    let c = m.head.config
+    let f = m.head.four[0]
+    let eps = c.rms_eps.to_f32()
+    let (d, r) = (c.head_dim, f.rot)
+    let n = x.len() / c.embd
+    // The index first: a key for each block that these tokens finish, then the best blocks for each token.
+    let id = f.index_dim
+    let raw = llmlab.model.times(w.index_k, x, mut s)
+    let iq = llmlab.model.norms(llmlab.model.times(w.index_q, x, mut s), w.index_q_norm, eps)
+    for t in 0..n {
+        let pos = first + t
+        llmlab.math.add_scaled(mut st.open[l].view_of_mut(), raw[t * id..(t + 1) * id], 1.0 / f.block.to_f32())
+        if (pos + 1) % f.block == 0 {
+            let key = llmlab.model.norms(st.open[l], w.index_k_norm, eps)
+            llmlab.model.turn(mut key.items.slice_mut(0, r), llmlab.model.angles(m.four[0].turns, pos + 1 - f.block, 1, 1.0), false)
+            st.blocks[l].append_copy(key)
+            for i in 0..id { st.open[l][i] = 0.0 }
+        }
+        for i in 0..f.index_heads { llmlab.model.turn(mut iq.items.slice_mut((t * f.index_heads + i) * id, (t * f.index_heads + i) * id + r), cs[t * r..(t + 1) * r], false) }
+    }
+    let looks: Vec<Vec<Run>> = []
+    for _ in 0..n { looks.push([]) }
+    let keys = st.blocks[l].view_of()
+    std.tasks.par_for_chunks_mut(mut looks, 1) { t, mut o => o[0] = chosen(iq[t * f.index_heads * id..(t + 1) * f.index_heads * id], keys, f, first + t) }
+
+    let both = llmlab.model.times(w.q, x, mut s)
+    let k = llmlab.model.norms(llmlab.model.times(w.k, x, mut s), w.k_norm, eps)
+    let v = llmlab.model.times(w.v, x, mut s)
+    let queries: Vec<llmlab.kv.Query> = Vec.with_capacity(n * c.heads)
+    let scale = 1.0 / d.to_f32().sqrt()
+    for t in 0..n {
+        let turned = cs[t * r..(t + 1) * r]
+        for i in 0..c.heads {
+            let at = (t * c.heads + i) * 2 * d
+            let q = llmlab.model.norms(both[at..at + d], w.q_norm, eps)
+            llmlab.model.turn(mut q.items.slice_mut(0, r), turned, false)
+            queries.push(llmlab.kv.Query.new(q, scale))
+        }
+        let pos = first + t
+        for i in 0..c.kv_heads {
+            let at = (t * c.kv_heads + i) * d
+            llmlab.model.turn(mut k.items.slice_mut(at, at + r), turned, false)
+            let piece = s.kv.pieces[w.place][pos / llmlab.kv.SEG].bytes.slice_mut(0, s.kv.shape.piece_bytes())
+            llmlab.kv.put(s.kv.shape, mut piece, i, pos % llmlab.kv.SEG, k[at..at + d], v[at..at + d])
+        }
+    }
+    let size = d + 2
+    let jobs = n * c.heads
+    let state: Vec<f32> = Vec.filled(jobs * size, 0.0)
+    for i in 0..jobs { state[i * size] = -std.f32.INFINITY }
+    let share = c.heads / c.kv_heads
+    let shape = s.kv.shape
+    let pieces = s.kv.pieces[w.place]
+    for g in 0..s.kv.away {
+        let used = false
+        for t in 0..n { for x in looks[t] { if x.from < (g + 1) * llmlab.kv.SEG && x.to > g * llmlab.kv.SEG { used = true } } }
+        if !used { continue }
+        let .File { at } = pieces[g].place else { continue }
+        let .Some(fd) = s.spill else { fail llmlab.pack.Problem { message: "the context was moved to a file that is gone" } }
+        let b = llmlab.pack.read(fd, at, shape.piece_bytes())?
+        let bytes = b.view_of()
+        std.tasks.par_for_chunks_mut(mut state, size) { job, mut o => look(shape, bytes, g, looks[job / c.heads], job % c.heads / share, queries[job], mut o) }
+    }
+    let near = s.kv.away
+    let ends = (first + n + llmlab.kv.SEG - 1) / llmlab.kv.SEG
+    std.tasks.par_for_chunks_mut(mut state, size) { job, mut o =>
+        for g in near..ends { look(shape, pieces[g].bytes.view_of(), g, looks[job / c.heads], job % c.heads / share, queries[job], mut o) }
+    }
+    let out: Vec<f32> = Vec.filled(jobs * d, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, d) { i, mut o =>
+        let by = 1.0 / state[i * size + 1]
+        for j in 0..d { o[j] = state[i * size + 2 + j] * by }
+        llmlab.math.gate(mut o, both[(i * 2 + 1) * d..(i * 2 + 2) * d])
+    }
+    llmlab.model.times(w.o, out, mut s)
+}
+
+/// Looks at the part of `runs` that is in piece `g`.
+fn look(shape: llmlab.kv.Shape, piece: [u8], g: u64, runs: [Run], h: u64, q: llmlab.kv.Query, mut state: [f32]) {
+    let (from, to) = (g * llmlab.kv.SEG, (g + 1) * llmlab.kv.SEG)
+    for x in runs {
+        if x.to <= from { continue }
+        if x.from >= to { break }
+        llmlab.kv.look(shape, piece, h, std.num.max(x.from, from) - from, std.num.min(x.to, to) - from, q, mut state)
+    }
+}
+
+/// The rows of the table of word pairs for a token, whose earlier ones are `before`, newest last.
+pub fn rows_of(f: llmlab.pack.Four, token: u32, before: [u32]) -> Vec<u64> {
+    let mixed = token.to_u64().wrapping_mul(f.multipliers[0])
+    let out: Vec<u64> = []
+    let cut = false
+    for s in 1..f.grams {
+        // The end of a text also ends what counts as before.
+        let t = if cut || before.len() < s { f.grams_end } else { before[before.len() - s].to_u64() }
+        if t == f.grams_end { cut = true }
+        mixed = mixed ^ t.wrapping_mul(f.multipliers[s])
+        for g in 0..f.per_gram {
+            let i = (s - 1) * f.per_gram + g
+            out.push(mixed % f.sizes[i] + f.offsets[i])
+        }
+    }
+    out
+}
+
+/// What the table has for each token: `embd` numbers.
+pub fn lookup(m: llmlab.model.Model, mut words: Vec<u32>, tokens: [u32]) -> Vec<f32>
+needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
+    let f = m.head.four[0]
+    let wide = f.grams_dim
+    let size = llmlab.repack.row_bytes(f.table_kind, wide)?
+    let rows: Vec<u64> = []
+    for t in tokens {
+        rows.append_copy(rows_of(f, t, words))
+        words.push(t)
+        if words.len() >= f.grams { words = words[words.len() - (f.grams - 1)..words.len()].to_vec() }
+    }
+    let out: Vec<f32> = Vec.filled(rows.len() * wide, 0.0)
+    let bad = std.sync.Atomic.new(false)
+    // Many small reads all over the file, so several at once.
+    std.tasks.par_for_chunks_mut(mut out, wide) { i, mut o =>
+        try {
+            let b = llmlab.pack.read(m.fd, f.table.at + rows[i] * size, size)?
+            llmlab.repack.to_f32(f.table_kind, b.view_of(), mut o)?
+        } catch { _ => bad.store(true, .Relaxed) }
+    }
+    if bad.load(.Relaxed) { fail llmlab.pack.Problem { message: "the table of word pairs can't be read" } }
+    if f.table_scale != 1.0 { for i in 0..out.len() { out[i] = out[i] * f.table_scale.to_f32() } }
+    out
+}
+
+/// Adds what word pairs mean to the streams.
+fn Grams.run(w: Grams, x: [f32], mut h: Vec<f32>, c: llmlab.pack.Config, f: llmlab.pack.Four, mut said: Vec<f32>, mut s: llmlab.model.Session) needs { std.tasks.Tasks } {
+    let (e, wide, eps) = (c.embd, c.embd * f.streams, c.rms_eps.to_f32())
+    let raw = llmlab.model.times(w.key, x, mut s)
+    let value = llmlab.model.times(w.value, x, mut s)
+    let key: Vec<f32> = Vec.filled(h.len(), 0.0)
+    norm_streams(raw, w.norm_key, e, eps, mut key)
+    let query: Vec<f32> = Vec.filled(h.len(), 0.0)
+    norm_streams(h, w.norm_query, e, eps, mut query)
+    let gated: Vec<f32> = Vec.filled(h.len(), 0.0)
+    for i in 0..h.len() / e {
+        let v = llmlab.math.dot(key[i * e..(i + 1) * e], query[i * e..(i + 1) * e]) / e.to_f32().sqrt()
+        let r = v.abs().max(0.000001).sqrt()
+        let by = sigmoid(if v > 0.0 { r } else if v < 0.0 { -r } else { 0.0 })
+        let t = i / f.streams
+        llmlab.math.add_scaled(mut gated.items.slice_mut(i * e, (i + 1) * e), value[t * e..(t + 1) * e], by)
+    }
+    let even: Vec<f32> = Vec.filled(h.len(), 0.0)
+    norm_streams(gated, w.norm_conv, e, eps, mut even)
+    let y = conv(mut said, even, w.conv, wide, f.grams)
+    llmlab.math.add_scaled(mut h.view_of_mut(), gated, 1.0)
+    llmlab.math.add_scaled(mut h.view_of_mut(), y, 1.0)
+}
+
+pub fn run(m: llmlab.model.Model, mut s: llmlab.model.Session, tokens: [u32], all: bool) -> Vec<f32>
+needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
+    let c = m.head.config
+    let f = m.head.four[0]
+    let net = m.four[0]
+    let n = tokens.len()
+    let (e, wide, eps) = (c.embd, c.embd * f.streams, c.rms_eps.to_f32())
+    let one = m.embed(tokens)?
+    let h: Vec<f32> = Vec.with_capacity(n * wide)
+    for t in 0..n { for _ in 0..f.streams { h.append_copy(one[t * e..(t + 1) * e].to_vec()) } }
+    let first = s.kv.len
+    s.kv.grow(n)
+    s.cache.tick(n)
+    let st = s.four.pop() ?? fail llmlab.pack.Problem { message: "the session has no state for this model" }
+    let cs = llmlab.model.angles(net.turns, first, n, 1.0)
+    for l in 0..c.layers {
+        let b = net.blocks[l]
+        let t0 = std.perf.now_ns()
+        if l == f.grams_layer {
+            let x = lookup(m, mut st.words, tokens)?
+            net.grams[0].run(x, mut h, c, f, mut st.said, mut s)
+        }
+        let (x, give) = b.before.take(h, c, f, mut s)
+        let a = if b.linear.len() > 0 { b.linear[0].run(x, f, eps, mut st.nets[l], mut st.past[l], mut s) }
+            else { attend(m, b.sparse[0], l, x, cs, first, mut st, mut s)? }
+        give_back(mut h, a, give, e)
+        let t1 = std.perf.now_ns()
+        s.times.attention += t1 - t0
+        let (y, gives) = b.after.take(h, c, f, mut s)
+        let r = m.mixture(mut s, l, y, n)?
+        let g = llmlab.model.times(b.gate, y, mut s)
+        let u = llmlab.model.times(b.up, y, mut s)
+        llmlab.math.swiglu(mut g.view_of_mut(), u)
+        let z = llmlab.model.times(b.down, g, mut s)
+        for t in 0..n { llmlab.math.add_scaled(mut r.items.slice_mut(t * e, (t + 1) * e), z[t * e..(t + 1) * e], sigmoid(llmlab.math.dot(y[t * e..(t + 1) * e], b.shared))) }
+        give_back(mut h, r, gives, e)
+        s.times.network += std.perf.now_ns() - t1
+    }
+    s.four.push(move st)
+    s.kept(n)?
+    let t = std.perf.now_ns()
+    let (x, _) = net.last.take(if all { h.view_of() } else { h.view_of()[(n - 1) * wide..n * wide] }, c, f, mut s)
+    let out = llmlab.model.times(m.output, x, mut s)
+    s.times.output += std.perf.now_ns() - t
+    out
+}

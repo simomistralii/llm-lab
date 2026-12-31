@@ -83,7 +83,7 @@ EXPORT R cuModuleLoadData(void **m, const char *text) { return *m = (void *)1, s
 #define N(i) (*(u64 *)a[i])
 #define F(i) (*(double *)a[i])
 #define MUL(name) static void run_##name(void **a) { name(P(0), P(1), P(2), P(3), N(4), N(5), N(6), N(7)); }
-MUL(mul_full) MUL(mul_nib) MUL(mul_knib) MUL(mul_mx) MUL(mul_byte) MUL(mul_half)
+MUL(mul_full) MUL(mul_nib) MUL(mul_knib) MUL(mul_mx) MUL(mul_byte) MUL(mul_half) MUL(mul_five) MUL(mul_three) MUL(mul_two)
 static void run_add(void **a) { add(P(0), P(1), N(2), N(3)); }
 static void run_squares(void **a) { squares(P(0), P(1), N(2), N(3)); }
 static void run_norm(void **a) { norm(P(0), P(1), P(2), P(3), N(4), N(5), F(6)); }
@@ -100,7 +100,7 @@ static void run_gather(void **a) { gather(P(0), P(1), P(2), P(3), P(4), P(5), N(
 
 #define K(name) { #name, run_##name }
 static struct { const char *name; void (*run)(void **); } kernels[] = {
-    K(mul_full), K(mul_nib), K(mul_knib), K(mul_mx), K(mul_byte), K(mul_half), K(add), K(squares), K(norm), K(short_norm), K(turn), K(keep), K(match), K(mix), K(blend),
+    K(mul_full), K(mul_nib), K(mul_knib), K(mul_mx), K(mul_byte), K(mul_half), K(mul_five), K(mul_three), K(mul_two), K(add), K(squares), K(norm), K(short_norm), K(turn), K(keep), K(match), K(mix), K(blend),
     K(pick), K(plan), K(gate), K(gather),
 };
 

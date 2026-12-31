@@ -19,6 +19,14 @@ pub struct Layer {
     gate_bias: Vec<f32>, up_bias: Vec<f32>, down_bias: Vec<f32>,
 }
 
+/// A layer of which only the router is used here.
+fn Layer.routed(move router: Weights) -> Layer {
+    Layer {
+        attn_norm: [], ffn_norm: [], q: none(), k: none(), v: none(), o: none(), q_bias: [], k_bias: [], v_bias: [], o_bias: [], q_norm: [], k_norm: [], sinks: [],
+        gate: none(), up: none(), down: none(), router: move router, router_bias: [], gate_bias: [], up_bias: [], down_bias: [],
+    }
+}
+
 pub struct Model {
     fd: std.os.Fd,
     head: llmlab.pack.Header,
@@ -29,11 +37,13 @@ pub struct Model {
     turns: Vec<f64>,
     /// Bytes of weights in memory, without experts.
     resident: u64,
+    /// What only Qwen4 has, or nothing.
+    four: Vec<llmlab.qwen4.Net>,
 }
 
-struct Loader { fd: std.os.Fd, head: llmlab.pack.Header, resident: u64 }
+pub struct Loader { fd: std.os.Fd, head: llmlab.pack.Header, resident: u64 }
 
-fn none() -> Weights { Weights { fmt: .Full, rows: 0, cols: 0, bytes: std.bytes.Bytes.new() } }
+pub fn none() -> Weights { Weights { fmt: .Full, rows: 0, cols: 0, bytes: std.bytes.Bytes.new() } }
 
 /// Bytes that one thread reads of a large matrix.
 const PART: u64 = 8388608
@@ -54,7 +64,7 @@ needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Probl
     move whole
 }
 
-fn Loader.weights(mut l: Loader, name: str) -> Weights
+pub fn Loader.weights(mut l: Loader, name: str) -> Weights
 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem } {
     let i = l.head.find(name) ?? fail llmlab.pack.Problem { message: "the model has no $name" }
     let m = l.head.matrices[i]
@@ -66,7 +76,7 @@ needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Probl
 }
 
 /// A norm or bias, or nothing if the model has none of that name.
-fn Loader.plain(mut l: Loader, name: str) -> Vec<f32>
+pub fn Loader.plain(mut l: Loader, name: str) -> Vec<f32>
 needs { std.sys.Fs } fails { std.sys.IoError, llmlab.pack.Problem } {
     let .Some(i) = l.head.find(name) else { return [] }
     let m = l.head.matrices[i]
@@ -85,7 +95,12 @@ pub fn open(path: str) -> Model needs { std.sys.Fs, std.tasks.Tasks } fails { st
     let c = l.head.config.clone()
     let moe = c.experts > 0
     let layers: Vec<Layer> = []
-    for i in 0..c.layers {
+    let four: Vec<llmlab.qwen4.Net> = []
+    if c.arch == "qwen4exp" {
+        four.push(llmlab.qwen4.load(mut l)?)
+        for i in 0..c.layers { layers.push(Layer.routed(l.weights("blk.$i.ffn_gate_inp.weight")?)) }
+    }
+    for i in 0..if four.len() > 0 { 0 } else { c.layers } {
         layers.push(Layer {
             attn_norm: l.plain("blk.$i.attn_norm.weight")?,
             ffn_norm: l.plain(if c.arch == "gpt-oss" { "blk.$i.post_attention_norm.weight" } else { "blk.$i.ffn_norm.weight" })?,
@@ -104,11 +119,11 @@ pub fn open(path: str) -> Model needs { std.sys.Fs, std.tasks.Tasks } fails { st
             down_bias: l.plain("blk.$i.ffn_down_exps.bias")?,
         })
     }
-    let norm = l.plain("output_norm.weight")?
+    let norm = if four.len() > 0 { [] } else { l.plain("output_norm.weight")? }
     let output = l.weights("output.weight")?
     let turns = turns_of(c)
     let Loader { fd, head, resident } = move l
-    Model { fd: move fd, head: move head, layers: move layers, norm: move norm, output: move output, turns: move turns, resident }
+    Model { fd: move fd, head: move head, layers: move layers, norm: move norm, output: move output, turns: move turns, resident, four: move four }
 }
 
 fn Loader.close(move l: Loader) needs { std.sys.Fs } { let Loader { fd, .. } = move l; std.sys.Fs.close_quiet(move fd) }
@@ -202,6 +217,8 @@ pub struct Session {
     /// Which experts each token used in each layer, if somebody wants to know.
     tracing: bool,
     trace: Vec<u32>,
+    /// What only Qwen4 remembers, or nothing.
+    four: Vec<llmlab.qwen4.State>,
 }
 
 /// Experts to read at once.
@@ -209,7 +226,8 @@ const ROUND: u64 = 8
 
 pub fn Model.session(m: Model, l: Limits, move spill: Option<std.os.Fd>) -> Session needs { std.sys.Fs } fails { llmlab.pack.Problem } {
     let c = m.head.config
-    let kv = llmlab.kv.Kv.new(llmlab.kv.Shape { layers: c.layers, heads: c.kv_heads, dim: c.head_dim, width: l.width }, l.context)
+    let kept = if m.four.len() > 0 { llmlab.qwen4.kept(m.head.four[0], c.layers) } else { c.layers }
+    let kv = llmlab.kv.Kv.new(llmlab.kv.Shape { layers: kept, heads: c.kv_heads, dim: c.head_dim, width: l.width }, l.context)
     let slots: u64 = 0
     let round = ROUND
     if c.experts > 0 {
@@ -224,7 +242,7 @@ pub fn Model.session(m: Model, l: Limits, move spill: Option<std.os.Fd>) -> Sess
     }
     Session {
         kv: move kv, cache: llmlab.cache.Cache.new(c.layers * c.experts, slots, l.half_life), spare: [], per_round: round, spill: move spill,
-        times: Times { attention: 0, network: 0, waiting: 0, reading: 0, output: 0 }, work: Work { act: llmlab.kern.Act.new(), tmp: [], jobs: [], parts: [] }, tracing: false, trace: [],
+        times: Times { attention: 0, network: 0, waiting: 0, reading: 0, output: 0 }, work: Work { act: llmlab.kern.Act.new(), tmp: [], jobs: [], parts: [] }, tracing: false, trace: [], four: if m.four.len() > 0 { [llmlab.qwen4.State.new(c, m.head.four[0])] } else { [] },
     }
 }
 
@@ -236,7 +254,7 @@ pub fn Session.close(move s: Session) needs { std.sys.Fs } {
 /// Bytes of all experts together.
 pub fn Model.expert_bytes(m: Model) -> u64 { m.head.stride() * m.head.config.experts * m.head.config.layers }
 
-fn times(w: Weights, x: [f32], mut s: Session) -> Vec<f32> needs { std.tasks.Tasks } {
+pub fn times(w: Weights, x: [f32], mut s: Session) -> Vec<f32> needs { std.tasks.Tasks } {
     let out: Vec<f32> = []
     s.work.act.set(x, w.cols, [], w.fmt)
     llmlab.kern.matmul(w.fmt, w.bytes.view_of(), w.rows, s.work.act, mut out, mut s.work.tmp)
@@ -274,7 +292,7 @@ fn add_bias(mut x: Vec<f32>, bias: [f32]) {
     for r in 0..x.len() / bias.len() { for i in 0..bias.len() { x[r * bias.len() + i] = x[r * bias.len() + i] + bias[i] } }
 }
 
-fn norms(x: [f32], w: [f32], eps: f32) -> Vec<f32> {
+pub fn norms(x: [f32], w: [f32], eps: f32) -> Vec<f32> {
     let n = w.len()
     let out: Vec<f32> = Vec.filled(x.len(), 0.0)
     for r in 0..x.len() / n { llmlab.math.norm(x[r * n..(r + 1) * n], w, eps, mut out.items.slice_mut(r * n, (r + 1) * n)) }
@@ -297,22 +315,35 @@ pub fn Model.embed(m: Model, tokens: [u32]) -> Vec<f32> needs { std.sys.Fs } fai
 
 /// The cosines and then the sines by which the pairs of a head turn, for `n` positions.
 pub fn Model.turned(m: Model, first: u64, n: u64) -> Vec<f32> {
-    let c = m.head.config
-    let half = c.head_dim / 2
-    let cs: Vec<f32> = Vec.filled(n * c.head_dim, 0.0)
+    angles(m.turns, first, n, m.head.config.yarn_size)
+}
+
+pub fn angles(turns: [f64], first: u64, n: u64, size: f64) -> Vec<f32> {
+    let half = turns.len()
+    let cs: Vec<f32> = Vec.filled(n * half * 2, 0.0)
     for i in 0..n {
         for j in 0..half {
-            let a = (first + i).to_f64() * m.turns[j]
-            cs[i * c.head_dim + j] = (a.cos() * c.yarn_size).to_f32()
-            cs[i * c.head_dim + half + j] = (a.sin() * c.yarn_size).to_f32()
+            let a = (first + i).to_f64() * turns[j]
+            cs[i * half * 2 + j] = (a.cos() * size).to_f32()
+            cs[i * half * 2 + half + j] = (a.sin() * size).to_f32()
         }
     }
     cs
 }
 
+/// Counts `n` more tokens of context, and moves old ones to the disk or stops when there is no room.
+pub fn Session.kept(mut s: Session, n: u64) needs { std.sys.Fs } fails { std.sys.IoError, llmlab.pack.Problem } {
+    s.kv.len += n
+    if s.spill is .Some(fd) { s.kv.spill(fd)? }
+    else if s.kv.memory() > s.kv.limit {
+        fail llmlab.pack.Problem { message: "the context needs more than ${s.kv.limit / 1048576} MB after ${s.kv.len} tokens: allow more with --context-ram, or name a file for older parts with --context-file" }
+    }
+}
+
 /// Runs `tokens` after what the session already holds. The result has the scores of the last token, or of every token if `all`.
 pub fn Model.run(m: Model, mut s: Session, tokens: [u32], all: bool) -> Vec<f32>
 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported } {
+    if m.four.len() > 0 { return llmlab.qwen4.run(m, mut s, tokens, all)? }
     let c = m.head.config
     let n = tokens.len()
     let e = c.embd
@@ -335,11 +366,7 @@ needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, llmlab.pack.Probl
         llmlab.math.add_scaled(mut h.view_of_mut(), f, 1.0)
         s.times.network += std.perf.now_ns() - t1
     }
-    s.kv.len += n
-    if s.spill is .Some(fd) { s.kv.spill(fd)? }
-    else if s.kv.memory() > s.kv.limit {
-        fail llmlab.pack.Problem { message: "the context needs more than ${s.kv.limit / 1048576} MB after ${s.kv.len} tokens: allow more with --context-ram, or name a file for older parts with --context-file" }
-    }
+    s.kept(n)?
     let t = std.perf.now_ns()
     let x = norms(if all { h.view_of() } else { h.view_of()[(n - 1) * e..n * e] }, m.norm, eps)
     let out = times(m.output, x, mut s)
@@ -355,7 +382,7 @@ fn dense(layer: Layer, mut s: Session, x: [f32]) -> Vec<f32> needs { std.tasks.T
 }
 
 /// Turns the pairs of a head by its position. Llama's files have the two numbers of a pair side by side, others half a head apart.
-fn turn(mut x: [f32], cs: [f32], side_by_side: bool) {
+pub fn turn(mut x: [f32], cs: [f32], side_by_side: bool) {
     let half = x.len() / 2
     for j in 0..half {
         let (p, q) = if side_by_side { (j * 2, j * 2 + 1) } else { (j, j + half) }
@@ -460,7 +487,7 @@ fn fetch(fd: std.os.Fd, ex: llmlab.pack.Experts, mut loads: Vec<Load>) -> bool n
     !bad.load(.Relaxed)
 }
 
-fn Model.mixture(m: Model, mut s: Session, l: u64, x: [f32], n: u64) -> Vec<f32>
+pub fn Model.mixture(m: Model, mut s: Session, l: u64, x: [f32], n: u64) -> Vec<f32>
 needs { std.sys.Fs, std.tasks.Tasks } fails { llmlab.pack.Problem } {
     let c = m.head.config
     let layer = m.layers[l]
