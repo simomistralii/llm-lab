@@ -399,9 +399,12 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
     let r = std.rand.seeded(1)
     let ids: Vec<u32> = []
     for _ in 0..100u64 { ids.push((r.unit() * std.num.min(m.head.config.vocab, 1000).to_f64()).to_u32()) }
-    let a = m.session(limits(args), .None)?
+    // The card keeps the context as it is. Rounding it to 8 bits here would hide small mistakes.
+    let l = limits(args)
+    l.width = 2
+    let a = m.session(l, .None)?
     defer a.close()
-    let b = m.session(limits(args), .None)?
+    let b = m.session(l, .None)?
     defer b.close()
     let g: Vec<llmlab.gpu.Gpu> = [llmlab.gpu.open(m, 256, (number(args, "--gpu-ram", 0.0) * MB).to_u64(), 0)?]
     std.sys.Stdio.eprintln("${g[0].cuda.name}: ${g[0].slots.len()} of ${g[0].here.len()} experts on it")
@@ -425,7 +428,7 @@ fails { Usage, std.sys.IoError, llmlab.pack.Problem, llmlab.repack.Unsupported }
     }
     let error = (off / all).sqrt()
     std.sys.Stdio.eprintln("the GPU and the processor differ by ${std.text.fmt_f64_fixed(error * 100.0, 2)}%, and choose the same token $same times of ${ids.len()}")
-    // The processor rounds to 8 bits and the GPU doesn't, which makes 1 to 5%. A wrong program makes far more. Not a number fails too.
+    // Rounding makes much less than 1%, and a wrong program far more than this. Not a number fails too.
     if !(error < 0.1) { fail llmlab.pack.Problem { message: "the GPU computes something wrong" } }
     std.sys.Stdio.eprintln("the GPU works")
 }

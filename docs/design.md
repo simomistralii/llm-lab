@@ -45,7 +45,7 @@ Nothing on this page was measured on that laptop.
 
 **Three places for experts.** The card starts with the same number of experts of each layer. In a layer that has all of its experts there, nothing waits. Otherwise the processor reads which experts were picked, computes the missing ones from RAM or the SSD while the card computes its own, and sends back one sum. After that, the hottest missing expert changes places with the coldest one on the card if it was used twice as much.
 
-**Not rounded.** The card multiplies with 32-bit vectors and the processor with 16-bit ones. Both are closer to exact arithmetic than the 8-bit vectors of llama.cpp's processor code, and they write the same text in the checks.
+**Not rounded.** The card multiplies with 32-bit vectors and the processor with 16-bit ones. Both are closer to exact arithmetic than the 8-bit vectors of llama.cpp's processor code, and with `--context-bits 16` their scores differ by less than 0.1%.
 
 What is known: NVIDIA's `ptxas` 12.9 accepts all programs for the RTX 50 series (`sm_120`), and on the pretended card the scores of models that llama.cpp computes without rounding are within 0.01% of its scores. What isn't: whether it runs on a real card, and how fast.
 

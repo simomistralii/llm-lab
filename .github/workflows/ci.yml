@@ -144,10 +144,10 @@ jobs:
           copy models\tiny-shakespeare-moe-Q4_0.gguf "models of a friend\tiny.gguf"
           llm-lab.exe find
           call trial\essai.bat "%CD%\models of a friend\tiny.gguf" < nul
-          type trial\resultat.txt
-          findstr /C:"the GPU works" trial\resultat.txt
-          findstr /C:"reply:" trial\resultat.txt
-          findstr /C:"Sans la carte, avec 8000" trial\resultat.txt
+          cd /d "%GITHUB_WORKSPACE%"
+          findstr /C:"the GPU works" trial\resultat.txt || exit /b 1
+          findstr /C:"reply:" trial\resultat.txt || exit /b 1
+          findstr /C:"Sans la carte, avec 8000" trial\resultat.txt || exit /b 1
           findstr /C:"friend" trial\resultat.txt && exit /b 1
           exit /b 0
       - uses: actions/upload-artifact@v4
